@@ -21,7 +21,7 @@
 /* ── Calendar ──────────────────────────────────────────────────────── */
 
 /* Days since 1970-01-01 for a proleptic Gregorian date (Hinnant). */
-static long astro_days_from_civil(int y, int m, int d)
+static inline long astro_days_from_civil(int y, int m, int d)
 {
     y -= m <= 2;
     long era = (y >= 0 ? y : y - 399) / 400;
@@ -31,13 +31,13 @@ static long astro_days_from_civil(int y, int m, int d)
     return era * 146097 + (long)doe - 719468;
 }
 
-static double astro_unix_from_civil(int y, int mo, int d, int h, int mi, double s)
+static inline double astro_unix_from_civil(int y, int mo, int d, int h, int mi, double s)
 {
     return (double)astro_days_from_civil(y, mo, d) * 86400.0 + h * 3600.0 + mi * 60.0 + s;
 }
 
 /* Parse "YYYY-MM-DD", "YYYY-MM-DDTHH:MM" or "YYYY-MM-DDTHH:MM:SS" (UTC). */
-static int astro_parse_iso(const char *str, double *unix_out)
+static inline int astro_parse_iso(const char *str, double *unix_out)
 {
     int y, mo, d, h = 0, mi = 0;
     double s = 0.0;
@@ -48,12 +48,12 @@ static int astro_parse_iso(const char *str, double *unix_out)
     return 1;
 }
 
-static double astro_jd(double unix_s) { return unix_s / 86400.0 + 2440587.5; }
+static inline double astro_jd(double unix_s) { return unix_s / 86400.0 + 2440587.5; }
 
 /* ── Earth rotation and Sun ────────────────────────────────────────── */
 
 /* Greenwich mean sidereal time, radians in [0, 2π). */
-static double astro_gmst(double unix_s)
+static inline double astro_gmst(double unix_s)
 {
     double d = astro_jd(unix_s) - 2451545.0;
     double T = d / 36525.0;
@@ -64,7 +64,7 @@ static double astro_gmst(double unix_s)
 }
 
 /* Unit vector from Earth to Sun in the mean-equator frame of date. */
-static void astro_sun_eci(double unix_s, double out[3])
+static inline void astro_sun_eci(double unix_s, double out[3])
 {
     double n = astro_jd(unix_s) - 2451545.0;
     double L = fmod(280.460 + 0.9856474 * n, 360.0);
@@ -87,7 +87,7 @@ typedef struct {
     double bstar;             /* 1/earth radii               */
 } TleRec;
 
-static int tle_checksum_ok(const char *l)
+static inline int tle_checksum_ok(const char *l)
 {
     int sum = 0;
     for (int i = 0; i < 68; i++) {
@@ -97,7 +97,7 @@ static int tle_checksum_ok(const char *l)
     return (sum % 10) == (l[68] - '0');
 }
 
-static double tle_field(const char *l, int a, int b)   /* columns [a,b) */
+static inline double tle_field(const char *l, int a, int b)   /* columns [a,b) */
 {
     char tmp[16]; int n = b - a;
     if (n > 15) n = 15;
@@ -105,14 +105,14 @@ static double tle_field(const char *l, int a, int b)   /* columns [a,b) */
     return strtod(tmp, NULL);
 }
 
-static int tle_is_line(const char *l, int len, char which)
+static inline int tle_is_line(const char *l, int len, char which)
 {
     return len >= 69 && l[0] == which && l[1] == ' ';
 }
 
 /* Validate and decode one line pair.  Returns NULL on success, else an
    error string.  l1/l2 must point at >= 69 readable chars.             */
-static const char *tle_decode(const char *l1, const char *l2, TleRec *r)
+static inline const char *tle_decode(const char *l1, const char *l2, TleRec *r)
 {
     if (!tle_checksum_ok(l1)) return "CHECKSUM ERROR LINE 1";
     if (!tle_checksum_ok(l2)) return "CHECKSUM ERROR LINE 2";
@@ -157,7 +157,7 @@ static const char *tle_decode(const char *l1, const char *l2, TleRec *r)
 /* Parse all element sets in text (2-line or 3-line format, mixed freely).
    Returns the number of records stored in out[0..max).  err (if non-NULL)
    receives the first problem seen, or an empty string.                  */
-static int tle_parse_set(const char *text, TleRec *out, int max, char *err, size_t errsz)
+static inline int tle_parse_set(const char *text, TleRec *out, int max, char *err, size_t errsz)
 {
     enum { MAXL = 4096 };
     const char *ls[MAXL]; int ll[MAXL]; int nl = 0;

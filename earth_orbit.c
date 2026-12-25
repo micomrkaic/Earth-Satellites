@@ -250,16 +250,6 @@ static void draw_char_dev(SDL_Renderer *ren, int x, int y, char c, int sc)
     SDL_RenderCopy(ren, g_font_tex, src, &dst);
 }
 
-static void draw_char(SDL_Renderer *ren, int x, int y, char c,
-                      uint8_t r, uint8_t g, uint8_t b, int sc)
-{
-    if (!g_font_tex) return;
-    SDL_SetTextureColorMod(g_font_tex, r, g, b);
-    SDL_RenderSetScale(ren, 1.0f, 1.0f);
-    draw_char_dev(ren, x, y, c, sc);
-    SDL_RenderSetScale(ren, (float)g_scale, (float)g_scale);
-}
-
 static void draw_str(SDL_Renderer *ren, int x, int y, const char *s,
                      uint8_t r, uint8_t g, uint8_t b, int sc)
 {
@@ -1522,7 +1512,7 @@ static void render_map_view(SDL_Renderer *ren, SDL_Texture *map_tex,
         SDL_RenderFillRect(ren, &sw);
 
         /* Name */
-        char nbuf[12]; snprintf(nbuf,sizeof(nbuf),"%d %s", i+1, e->name);
+        char nbuf[24]; snprintf(nbuf,sizeof(nbuf),"%d %.9s", i+1, e->name);
         draw_str(ren, WIN_W-182, legend_y,
                  nbuf, s->visible?e->cr:50, s->visible?e->cg:50, s->visible?e->cb:50, 1);
 
@@ -2093,8 +2083,9 @@ static void video_frame(SDL_Renderer *ren) {
 
 #else /* __EMSCRIPTEN__ — video capture not available in browser */
 
-static int  video_start(void)              { return 0; }
-static void video_stop(void)               {}
+/* process_key() ignores V in the browser, so the stubs may go unused. */
+__attribute__((unused)) static int  video_start(void)              { return 0; }
+__attribute__((unused)) static void video_stop(void)               {}
 static void video_frame(SDL_Renderer *ren) { (void)ren; }
 
 #endif /* __EMSCRIPTEN__ */

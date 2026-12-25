@@ -19,17 +19,40 @@ TARBALL = "world-atlas-2.0.2.tgz"
 TOPO_PATH = "package/countries-50m.json"   # use 50m for good detail
 OUT = "map_data.h"
 
-# ── fetch tarball ──────────────────────────────────────────────────────────
+# ── fetch tarball (integrity-pinned) ───────────────────────────────────────
+# npm's own subresource-integrity string for world-atlas@2.0.2.  The tarball
+# is rejected unless its SHA-512 matches, so a changed or tampered package
+# can never silently alter the generated map.
+import base64, hashlib
+INTEGRITY = ("sha512-IXfV0qwlKXpckz1FhwXVwKRjiIhOnWttOskm5CtxMsjgE/MXAYRHWJqgXOpM8IkcPBoXnyTU5lFHcYa5ChG0LQ==")
+
+def integrity_ok(path):
+    with open(path, "rb") as f:
+        digest = hashlib.sha512(f.read()).digest()
+    return "sha512-" + base64.b64encode(digest).decode() == INTEGRITY
+
+if os.path.exists(TARBALL) and not integrity_ok(TARBALL):
+    print(f"Cached {TARBALL} fails its integrity check - deleting it.", file=sys.stderr)
+    os.remove(TARBALL)
+
 if not os.path.exists(TARBALL):
     print(f"Downloading {NPM_URL} ...", end="", flush=True)
     try:
         urllib.request.urlretrieve(NPM_URL, TARBALL)
-        print(f" done  ({os.path.getsize(TARBALL)//1024} KB)")
     except Exception as exc:
-        print(f"\nERROR: {exc}", file=sys.stderr)
+        print(f"\nERROR: could not download {NPM_URL}\n       ({exc})\n"
+              f"Offline?  Download it on another machine, put it next to this script as\n"
+              f"{TARBALL}, and run again - or copy a ready-made map_data.h here.",
+              file=sys.stderr)
         sys.exit(1)
+    if not integrity_ok(TARBALL):
+        os.remove(TARBALL)
+        print("\nERROR: downloaded tarball does not match the pinned SHA-512; refusing to use it.",
+              file=sys.stderr)
+        sys.exit(1)
+    print(f" done  ({os.path.getsize(TARBALL)//1024} KB, integrity OK)")
 else:
-    print(f"Using cached {TARBALL}")
+    print(f"Using cached {TARBALL} (integrity OK)")
 
 # ── extract and parse TopoJSON ─────────────────────────────────────────────
 print(f"Parsing {TOPO_PATH} ...")

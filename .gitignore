@@ -1,7 +1,10 @@
 # Build output
 earth_orbit
 web/
+docs/
 earth_orbit_web.zip
+tests/test_astro
+tests/test_sim
 
 # Generated header (reproducible from gen_map_data.py)
 map_data.h

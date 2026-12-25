@@ -6,7 +6,8 @@
 #   make uninstall   → remove installed files
 #   make wasm        → WASM build      ./web/index.html
 #   make serve       → local test server for WASM
-#   make pages       → copy WASM build to docs/ (for GitHub Pages)
+#   make pages       → single-file WASM build into docs/ (CI publishes it; git-ignored)
+#   make check       → unit tests under AddressSanitizer + UBSan
 #   make zip         → create earth_orbit_web.zip for itch.io
 #   make clean       → remove binaries and web/
 #   make distclean   → also remove map_data.h and cached tarball
@@ -19,7 +20,7 @@ PREFIX  ?= $(HOME)/.local
 BINDIR   = $(PREFIX)/bin
 MANDIR   = $(PREFIX)/share/man/man6
 
-CFLAGS_NATIVE  = -O2 -std=c17 $(shell sdl2-config --cflags)
+CFLAGS_NATIVE  = -O2 -std=c17 -Wall -Wextra $(CFLAGS_EXTRA) $(shell sdl2-config --cflags)
 LIBS_NATIVE    = $(shell sdl2-config --libs) -lm
 # GROWABLE_ARRAYBUFFERS=0 is essential on emcc 6.0.2: that release defaulted
 # it to 1, making the runtime back HEAP* with a resizable ArrayBuffer via
@@ -62,12 +63,24 @@ all: $(BIN)
 $(MAP_DATA):
 	$(PYTHON) gen_map_data.py
 
-$(BIN): $(SRC) $(MAP_DATA)
+HEADERS  = astro.h sgp4.h
+
+$(BIN): $(SRC) $(HEADERS) $(MAP_DATA)
 	$(CC) $(CFLAGS_NATIVE) -o $@ $< $(LIBS_NATIVE)
 
 .PHONY: run
 run: $(BIN)
 	./$(BIN)
+
+# ── Tests: pure-math checks (SGP4 vs Vallado, Sun, GMST, TLE parser) and
+#    simulator checks (pass prediction, SSO precession, TLE hand-off).  Both
+#    run under AddressSanitizer + UndefinedBehaviorSanitizer.
+.PHONY: check
+check: $(MAP_DATA)
+	$(CC) -std=c17 -O1 -g -Wall -Wextra -fsanitize=address,undefined -o tests/test_astro tests/test_astro.c -lm
+	./tests/test_astro
+	$(CC) -std=c17 -O1 -g -fsanitize=address,undefined $(shell sdl2-config --cflags) -o tests/test_sim tests/test_sim.c $(LIBS_NATIVE)
+	./tests/test_sim
 
 # ── WASM build ──────────────────────────────────────────────────────────────
 .PHONY: wasm
@@ -114,13 +127,13 @@ pages: $(MAP_DATA)
 	mkdir -p docs
 	rm -f docs/index.wasm
 	$(EMCC) $(SRC) $(CFLAGS_PAGES) -o docs/index.html
-	@echo "docs/ is ready — commit it and enable GitHub Pages (main branch, /docs)."
+	@echo "docs/index.html built (git-ignored; the Pages workflow publishes it)."
 
 # ── Housekeeping ─────────────────────────────────────────────────────────────
 .PHONY: clean
 clean:
-	rm -f $(BIN)
-	rm -rf $(WEB_DIR)
+	rm -f $(BIN) tests/test_astro tests/test_sim
+	rm -rf $(WEB_DIR) docs
 
 .PHONY: distclean
 distclean: clean
