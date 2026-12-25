@@ -2419,9 +2419,9 @@ static void hash_publish(void)
     if (!strcmp(buf, last)) return;
     snprintf(last, sizeof last, "%s", buf);
     EM_ASM({
-        var p = $0, s = '';
+        var p = $0, s = "";
         while (HEAPU8[p]) s += String.fromCharCode(HEAPU8[p++]);
-        try { history.replaceState(null, '', '#' + s); } catch (e) {}
+        try { history.replaceState(null, "", "#" + s); } catch (e) {}
     }, buf);
 }
 #endif
@@ -2856,7 +2856,7 @@ int main(int argc, char **argv) {
 #ifdef __EMSCRIPTEN__
     char hash_buf[200];
     EM_ASM({
-        var h = (location.hash || '').substring(1);
+        var h = (location.hash || "").substring(1);
         var n = Math.min(h.length, $1 - 1);
         for (var i = 0; i < n; i++) HEAPU8[$0 + i] = h.charCodeAt(i) & 127;
         HEAPU8[$0 + n] = 0;
