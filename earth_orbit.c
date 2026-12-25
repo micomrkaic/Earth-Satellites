@@ -2419,7 +2419,8 @@ static void hash_publish(void)
     if (!strcmp(buf, last)) return;
     snprintf(last, sizeof last, "%s", buf);
     EM_ASM({
-        var p = $0, s = "";
+        var p = $0;
+        var s = "";
         while (HEAPU8[p]) s += String.fromCharCode(HEAPU8[p++]);
         try { history.replaceState(null, "", "#" + s); } catch (e) {}
     }, buf);
