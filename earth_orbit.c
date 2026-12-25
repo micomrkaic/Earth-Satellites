@@ -28,8 +28,11 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <time.h>
 #include "map_data.h"   /* Natural Earth 1:50m coastlines + borders (gen_map_data.py) */
+#include "astro.h"      /* GMST, Sun position, TLE parser (unit-tested)                 */
+#include "sgp4.h"       /* near-Earth SGP4 propagator (unit-tested)                      */
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -67,7 +70,8 @@ static inline int dev(double v) { return (int)lround(v * g_scale); }
 
 #define RE        6371000.0
 #define GM        3.986004418e14
-#define OMEGA_E   7.2921150e-5
+#define RE_J2     6378137.0          /* equatorial radius, used in the J2 term only */
+#define OMEGA_E   7.2921159e-5       /* sidereal rate, matches astro_gmst()          */
 #define J2_COEFF  1.08263e-3
 #define PI        3.14159265358979323846
 #define DEG       (PI/180.0)
@@ -87,6 +91,8 @@ static inline int dev(double v) { return (int)lround(v * g_scale); }
 
 /* J2000.0 = 2000-01-01 12:00:00 UTC as Unix timestamp */
 #define J2000_UNIX   946728000.0
+#define TLE_MAX      128      /* element sets kept from one file/drop */
+#define TLE_BUF      65536    /* max text accepted from a drop        */
 /* Earth sidereal rotation period in seconds */
 #define SIDEREAL_DAY  86164.0905
 
@@ -306,6 +312,41 @@ static inline void dline(SDL_Renderer *ren, int x0, int y0, int x1, int y1) {
    ====================================================================== */
 typedef struct { double x, y, z; } V3;
 
+/* ======================================================================
+   Simulation clock and Sun
+   t = 0 corresponds to g_epoch_unix (UTC).  The Earth is rotated by its
+   true sidereal angle at that instant and the Sun direction follows the
+   calendar date, so day/night, seasons and the HUD date are consistent.
+   ====================================================================== */
+static double g_epoch_unix = J2000_UNIX;  /* UTC at sim t = 0                  */
+static double g_sim_time   = 0.0;         /* seconds since epoch               */
+static double g_sim_acc    = 0.0;
+static double g_earth_angle= 0.0;         /* GMST, radians                     */
+static V3     g_sun        = {1.0, 0.0, 0.0};   /* unit vector to Sun (ECI)    */
+static int    g_show_stn   = 0;         /* T: ground stations + pass list       */
+static int    g_show_pred  = 0;         /* O: predicted ground tracks (map)     */
+static int    g_use_j2     = 0;         /* J: J2 oblateness on/off              */
+
+static void sync_sun(void)
+{
+    double s[3];
+    astro_sun_eci(g_epoch_unix + g_sim_time, s);
+    g_sun = (V3){s[0], s[1], s[2]};
+}
+
+/* One-line status message (TLE results etc.), shown for a few seconds. */
+static char     g_status[72];
+static uint32_t g_status_until = 0;
+static void set_status(const char *fmt, ...) __attribute__((format(printf,1,2)));
+static void set_status(const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(g_status, sizeof g_status, fmt, ap);
+    va_end(ap);
+    g_status_until = SDL_GetTicks() + 7000u;
+    printf("%s\n", g_status);
+}
+
 static inline V3     v3add(V3 a, V3 b)    { return (V3){a.x+b.x,a.y+b.y,a.z+b.z}; }
 static inline V3     v3scl(V3 a, double s){ return (V3){a.x*s,a.y*s,a.z*s}; }
 static inline double v3dot(V3 a, V3 b)    { return a.x*b.x+a.y*b.y+a.z*b.z; }
@@ -524,6 +565,8 @@ static double orbit_period(double a) {
 typedef struct {
     V3  pos, vel;
     const OrbEl *el;
+    const Sgp4  *sg;      /* non-NULL: position comes from SGP4, not integration */
+    double       sg_t;    /* seconds since the element-set epoch (SGP4 only)     */
     /* 3D trail (ECI positions) */
     V3  trail[TRAIL_LEN];
     int trail_head, trail_cnt, trail_ctr;
@@ -536,6 +579,7 @@ typedef struct {
 
 static void sat_init(Sat *s, const OrbEl *el) {
     s->el=el;
+    s->sg=NULL; s->sg_t=0.0;
     el_to_state(el,&s->pos,&s->vel);
     s->trail_head=0; s->trail_cnt=0; s->trail_ctr=0;
     s->gt_head=0;    s->gt_cnt=0;
@@ -547,7 +591,9 @@ static V3 gravity(V3 pos, int use_j2) {
     V3 a=v3scl(pos,-GM/(r2*r));
     if (use_j2) {
         double z2r2=(pos.z*pos.z)/r2;
-        double fac=1.5*J2_COEFF*GM*RE*RE/(r2*r2*r);
+        /* a = -(3/2) J2 mu Re^2 / r^5 * [x(1-5z²/r²), y(1-5z²/r²), z(3-5z²/r²)]  — an
+           oblate Earth pulls harder at the equator, so the x,y term is inward there. */
+        double fac=-1.5*J2_COEFF*GM*RE_J2*RE_J2/(r2*r2*r);
         a.x+=fac*pos.x*(1.0-5.0*z2r2);
         a.y+=fac*pos.y*(1.0-5.0*z2r2);
         a.z+=fac*pos.z*(3.0-5.0*z2r2);
@@ -555,7 +601,22 @@ static V3 gravity(V3 pos, int use_j2) {
     return a;
 }
 
-static void sat_step(Sat *s, double dt, int use_j2, double earth_angle) {
+/* Minimal propagation state, shared by satellites, the TLE catalogue, pass
+   prediction and predicted ground tracks.  With sg set, the state comes
+   from SGP4 (metres, TEME ≈ our ECI); otherwise it is integrated.        */
+typedef struct { V3 pos, vel; const Sgp4 *sg; double sg_t; } Prop;
+
+static void prop_step(Prop *p, double dt, int use_j2)
+{
+    if (p->sg) {
+        double r[3], v[3];
+        p->sg_t += dt;
+        if (sgp4_propagate(p->sg, p->sg_t / 60.0, r, v) == SGP4_OK) {
+            p->pos = (V3){r[0]*1e3, r[1]*1e3, r[2]*1e3};
+            p->vel = (V3){v[0]*1e3, v[1]*1e3, v[2]*1e3};
+        }
+        return;
+    }
     /* Adaptive sub-stepping: near perigee of highly eccentric orbits
        (e.g. Molniya, perigee ~535 km) the satellite moves ~10 km/s and the
        force changes ~5.8 % per 20 s step — too large for energy conservation.
@@ -564,20 +625,27 @@ static void sat_step(Sat *s, double dt, int use_j2, double earth_angle) {
          alt < 4000 km → 4 sub-steps of 5 s     (force Δ ≈ 1.4 %)
          alt <10000 km → 2 sub-steps of 10 s
          otherwise    → 1 sub-step  of 20 s                              */
-    double r   = v3len(s->pos);
+    double r   = v3len(p->pos);
     double alt = r - RE;
     int    ns  = (alt < 1000e3) ? 8 :
                  (alt < 4000e3) ? 4 :
                  (alt <10000e3) ? 2 : 1;
+    if (dt > DT_PHYS) ns *= (int)ceil(dt / DT_PHYS);
     double sub = dt / ns;
 
     for (int k = 0; k < ns; k++) {
-        V3 a0  = gravity(s->pos, use_j2);
-        s->vel = v3add(s->vel, v3scl(a0, 0.5*sub));
-        s->pos = v3add(s->pos, v3scl(s->vel, sub));
-        V3 a1  = gravity(s->pos, use_j2);
-        s->vel = v3add(s->vel, v3scl(a1, 0.5*sub));
+        V3 a0  = gravity(p->pos, use_j2);
+        p->vel = v3add(p->vel, v3scl(a0, 0.5*sub));
+        p->pos = v3add(p->pos, v3scl(p->vel, sub));
+        V3 a1  = gravity(p->pos, use_j2);
+        p->vel = v3add(p->vel, v3scl(a1, 0.5*sub));
     }
+}
+
+static void sat_step(Sat *s, double dt, int use_j2, double earth_angle) {
+    Prop p = { s->pos, s->vel, s->sg, s->sg_t };
+    prop_step(&p, dt, use_j2);
+    s->pos = p.pos; s->vel = p.vel; s->sg_t = p.sg_t;
 
     if (++s->trail_ctr >= TRAIL_STEP) {
         s->trail_ctr=0;
@@ -626,7 +694,7 @@ static const OrbEl ORBITS[NUM_SATS] = {
     {  7000000.0,0.000,90.0*DEG, 90.0*DEG,  0.0*DEG,  0.0*DEG,"POLAR",   50,255, 50},
     { 26560000.0,0.000,55.0*DEG,160.0*DEG,  0.0*DEG,240.0*DEG,"MEO/GPS",255, 50,255},
     { 42164000.0,0.270,63.4*DEG,180.0*DEG,270.0*DEG,270.0*DEG,"TUNDRA", 255,165,  0},
-    {  7178000.0,0.000,98.7*DEG,130.0*DEG,  0.0*DEG,180.0*DEG,"SSO",    255,150,200},
+    {  7178000.0,0.000,98.60*DEG,130.0*DEG, 0.0*DEG,180.0*DEG,"SSO",    255,150,200},  /* i chosen so J2 precesses the node ≈ +0.99 deg/day (sun-synchronous) */
 };
 
 /* ======================================================================
@@ -707,6 +775,306 @@ static void gps_step(GpsSat *s, double dt, int use_j2) {
     s->pos = v3add(s->pos, v3scl(s->vel, dt));
     V3 a1 = gravity(s->pos, use_j2);
     s->vel = v3add(s->vel, v3scl(a1, 0.5*dt));
+}
+
+/* ======================================================================
+   Imported element sets (TLE)
+   g_tle[0]  drives satellite slot NUM_SATS-1 (full trail / ground track).
+   g_tle[1…] form a lightweight catalogue drawn like the GPS constellation.
+   Near-Earth sets are propagated with SGP4 from their own epoch; deep-space
+   sets (period ≥ 225 min) fall back to Kepler + optional J2, because SDP4
+   is not implemented.
+   ====================================================================== */
+typedef struct {
+    TleRec rec;
+    Sgp4   sg;
+    int    sgp4_ok;
+    OrbEl  el;                   /* for orbit ring / info panel (mean elements) */
+} TleSat;
+typedef struct { V3 pos, vel; double sg_t; } CatState;
+
+static TleSat   g_tle[TLE_MAX];
+static CatState g_cat[TLE_MAX];
+static int      g_tle_n = 0;
+
+static void tle_make(TleSat *t, const TleRec *rec, int idx)
+{
+    static const uint8_t pal[6][3] = {
+        {255,220,100},{120,220,255},{255,140,120},{170,255,150},{220,160,255},{255,200,160}};
+    t->rec = *rec;
+    double n_rad_min = rec->n_revday * 2.0*PI / 1440.0;
+    int rc = sgp4_init(&t->sg, n_rad_min, rec->ecc, rec->inc_deg*DEG, rec->raan_deg*DEG,
+                       rec->argp_deg*DEG, rec->M_deg*DEG, rec->bstar);
+    t->sgp4_ok = (rc == SGP4_OK);
+    double n_rad_s = rec->n_revday * 2.0*PI / 86400.0;
+    double a = t->sgp4_ok ? t->sg.ao * SGP4_RE_KM * 1000.0
+                          : cbrt(GM / (n_rad_s * n_rad_s));
+    t->el = (OrbEl){ a, rec->ecc, rec->inc_deg*DEG, rec->raan_deg*DEG, rec->argp_deg*DEG,
+                     rec->M_deg*DEG, t->rec.name,
+                     pal[idx%6][0], pal[idx%6][1], pal[idx%6][2] };
+}
+
+/* State at an absolute UTC time.  SGP4 where available; otherwise the
+   epoch elements with the mean anomaly advanced by the mean motion.     */
+static void tle_state_at(const TleSat *t, double unix_s, V3 *pos, V3 *vel)
+{
+    double dt = unix_s - t->rec.epoch_unix;
+    if (t->sgp4_ok) {
+        double r[3], v[3];
+        if (sgp4_propagate(&t->sg, dt / 60.0, r, v) == SGP4_OK) {
+            *pos = (V3){r[0]*1e3, r[1]*1e3, r[2]*1e3};
+            *vel = (V3){v[0]*1e3, v[1]*1e3, v[2]*1e3};
+            return;
+        }
+    }
+    OrbEl e = t->el;
+    e.M0 = fmod(e.M0 + sqrt(GM / (e.a*e.a*e.a)) * dt, 2.0*PI);
+    el_to_state(&e, pos, vel);
+}
+
+/* Cylindrical Earth-shadow test against the current Sun direction. */
+static int in_eclipse(V3 pos)
+{
+    double d = v3dot(pos, g_sun);
+    if (d >= 0.0) return 0;
+    V3 perp = v3add(pos, v3scl(g_sun, -d));
+    return v3len(perp) < RE;
+}
+
+/* ======================================================================
+   Ground stations and pass prediction
+   ====================================================================== */
+typedef struct { const char *name; double lat, lon; } Station;
+#define N_STATIONS 6
+static const Station STATIONS[N_STATIONS] = {
+    {"SVALBARD",    78.23,   15.39},
+    {"FAIRBANKS",   64.84, -147.72},
+    {"WALLOPS",     37.94,  -75.46},
+    {"KOUROU",       5.24,  -52.77},
+    {"HARTEBEESTH",-25.89,   27.69},
+    {"CANBERRA",   -35.40,  148.98},
+};
+#define MIN_ELEV_DEG   5.0
+#define MAX_PASSES     8
+#define PASS_HORIZON   (24.0*3600.0)
+#define PASS_STEP      10.0
+
+static V3 station_eci(int i, double earth_angle)
+{
+    double la = STATIONS[i].lat*DEG, lo = STATIONS[i].lon*DEG;
+    V3 ef = { cos(la)*cos(lo), cos(la)*sin(lo), sin(la) };
+    return rz(ef, earth_angle);                      /* unit vector */
+}
+
+/* Elevation of a satellite above a station's horizon (spherical Earth). */
+static double elevation_deg(V3 sat, V3 up)
+{
+    V3 rng = v3add(sat, v3scl(up, -RE));
+    double d = v3len(rng);
+    if (d < 1.0) return 90.0;
+    return asin(fmax(-1.0, fmin(1.0, v3dot(rng, up)/d))) / DEG;
+}
+
+typedef struct { int stn; double aos, los, maxel; } Pass;   /* times: s from now */
+
+/* Next passes (above MIN_ELEV_DEG) of a satellite over every station,
+   sorted by acquisition time.  Propagates a copy of the satellite for up
+   to PASS_HORIZON with a 10 s step; AOS/LOS are linearly interpolated.   */
+static int predict_passes(V3 pos, V3 vel, const Sgp4 *sg, double sg_t,
+                          double earth_angle, int use_j2, Pass *out, int max)
+{
+    Prop p = { pos, vel, sg, sg_t };
+    int n = 0;
+    double prev_el[N_STATIONS], prev2[N_STATIONS], aos[N_STATIONS], mx[N_STATIONS];
+    int up[N_STATIONS];
+    for (int i = 0; i < N_STATIONS; i++) {
+        prev_el[i] = elevation_deg(p.pos, station_eci(i, earth_angle)) - MIN_ELEV_DEG;
+        up[i] = prev_el[i] >= 0.0;
+        aos[i] = 0.0; mx[i] = up[i] ? prev_el[i] + MIN_ELEV_DEG : 0.0;
+        prev2[i] = prev_el[i];
+    }
+    for (double t = PASS_STEP; t <= PASS_HORIZON; t += PASS_STEP) {
+        prop_step(&p, PASS_STEP, use_j2);
+        double th = earth_angle + OMEGA_E * t;
+        for (int i = 0; i < N_STATIONS; i++) {
+            double e = elevation_deg(p.pos, station_eci(i, th));
+            double ex = e - MIN_ELEV_DEG;
+            if (!up[i] && ex >= 0.0) {
+                up[i] = 1; mx[i] = e;
+                aos[i] = t - PASS_STEP + PASS_STEP * (-prev_el[i]) / (ex - prev_el[i]);
+            } else if (up[i]) {
+                if (e > mx[i]) mx[i] = e;
+                /* just past the peak: refine it with a parabola through the 3 samples */
+                double y0 = prev2[i] + MIN_ELEV_DEG, y1 = prev_el[i] + MIN_ELEV_DEG, a2 = 0.5*(y0 + e) - y1;
+                if (e < y1 && y1 >= y0 && a2 < 0.0) {
+                    double b2 = 0.5*(e - y0), pk = y1 - b2*b2/(4.0*a2);
+                    if (pk > mx[i]) mx[i] = pk;
+                }
+                if (ex < 0.0) {
+                    up[i] = 0;
+                    double los = t - PASS_STEP + PASS_STEP * prev_el[i] / (prev_el[i] - ex);
+                    if (n < max) {
+                        out[n++] = (Pass){ i, aos[i], los, mx[i] };
+                    } else {                    /* keep the earliest `max` */
+                        int w = 0;
+                        for (int k = 1; k < max; k++) if (out[k].aos > out[w].aos) w = k;
+                        if (aos[i] < out[w].aos) out[w] = (Pass){ i, aos[i], los, mx[i] };
+                    }
+                }
+            }
+            prev2[i] = prev_el[i];
+            prev_el[i] = ex;
+        }
+    }
+    /* sort by AOS (n is tiny) */
+    for (int i = 1; i < n; i++) {
+        Pass k = out[i]; int j = i - 1;
+        while (j >= 0 && out[j].aos > k.aos) { out[j+1] = out[j]; j--; }
+        out[j+1] = k;
+    }
+    return n;
+}
+
+/* ── Overlays: stations, catalogue, terminator, predicted tracks ───────── */
+static void sat_latlon(V3 pos, double earth_angle, double *lat, double *lon)
+{
+    V3 ef = rz(v3norm(pos), -earth_angle);
+    *lat = asin(fmax(-1.0, fmin(1.0, ef.z)));
+    *lon = atan2(ef.y, ef.x);
+}
+
+/* True if any visible satellite is above the station's elevation mask. */
+static int station_in_contact(int i, const Sat sats[NUM_SATS])
+{
+    V3 up = station_eci(i, g_earth_angle);
+    for (int k = 0; k < NUM_SATS; k++)
+        if (sats[k].visible && elevation_deg(sats[k].pos, up) >= MIN_ELEV_DEG) return 1;
+    return 0;
+}
+
+static void render_stations_3d(SDL_Renderer *ren, double Rpx, double yaw, double pitch,
+                               const Sat sats[NUM_SATS])
+{
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+    for (int i = 0; i < N_STATIONS; i++) {
+        V3 sv = eci_to_view(v3scl(station_eci(i, g_earth_angle), RE), yaw, pitch);
+        if (occluded(sv, Rpx)) continue;
+        int sx = px_x(sv, Rpx), sy = px_y(sv, Rpx);
+        if (sx < 4 || sx >= WIN_W-4 || sy < 4 || sy >= WIN_H-4) continue;
+        int hot = station_in_contact(i, sats);
+        uint8_t r = hot ? 255 : 90, g = hot ? 255 : 220, b = hot ? 120 : 140;
+        SDL_SetRenderDrawColor(ren, r, g, b, 255);
+        dline(ren, sx-4, sy+3, sx+4, sy+3);
+        dline(ren, sx-4, sy+3, sx,   sy-4);
+        dline(ren, sx+4, sy+3, sx,   sy-4);
+        if (Rpx > 120.0) draw_str(ren, sx+7, sy-4, STATIONS[i].name, r, g, b, 1);
+    }
+}
+
+static void render_stations_map(SDL_Renderer *ren, const Sat sats[NUM_SATS])
+{
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+    for (int i = 0; i < N_STATIONS; i++) {
+        int mx = map_lon_to_px(STATIONS[i].lon*DEG), my = map_lat_to_py(STATIONS[i].lat*DEG);
+        int hot = station_in_contact(i, sats);
+        uint8_t r = hot ? 255 : 90, g = hot ? 255 : 220, b = hot ? 120 : 140;
+        SDL_SetRenderDrawColor(ren, r, g, b, 255);
+        dline(ren, mx-4, my+3, mx+4, my+3);
+        dline(ren, mx-4, my+3, mx,   my-4);
+        dline(ren, mx+4, my+3, mx,   my-4);
+        draw_str(ren, mx+7, my-4, STATIONS[i].name, r, g, b, 1);
+    }
+}
+
+/* Imported catalogue (element sets 2…n): small diamonds like the GPS dots. */
+static void render_catalog_3d(SDL_Renderer *ren, double Rpx, double yaw, double pitch)
+{
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+    for (int j = 1; j < g_tle_n; j++) {
+        V3 sv = eci_to_view(g_cat[j].pos, yaw, pitch);
+        if (occluded(sv, Rpx)) continue;
+        int sx = px_x(sv, Rpx), sy = px_y(sv, Rpx);
+        if (sx < 3 || sx >= WIN_W-3 || sy < 3 || sy >= WIN_H-3) continue;
+        const OrbEl *e = &g_tle[j].el;
+        SDL_SetRenderDrawColor(ren, e->cr, e->cg, e->cb, 255);
+        dline(ren, sx-3, sy, sx, sy-3); dline(ren, sx, sy-3, sx+3, sy);
+        dline(ren, sx+3, sy, sx, sy+3); dline(ren, sx, sy+3, sx-3, sy);
+        if (g_tle_n <= 9) draw_str(ren, sx+6, sy-4, e->name, e->cr, e->cg, e->cb, 1);
+    }
+}
+
+static void render_catalog_map(SDL_Renderer *ren)
+{
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+    for (int j = 1; j < g_tle_n; j++) {
+        double lat, lon;
+        sat_latlon(g_cat[j].pos, g_earth_angle, &lat, &lon);
+        int mx = map_lon_to_px(lon), my = map_lat_to_py(lat);
+        if (mx < 3 || mx >= MAP_W-3 || my < 3 || my >= WIN_H-3) continue;
+        const OrbEl *e = &g_tle[j].el;
+        SDL_SetRenderDrawColor(ren, e->cr, e->cg, e->cb, 255);
+        SDL_Rect dot = { mx-2, my-2, 5, 5 };
+        SDL_RenderFillRect(ren, &dot);
+        if (g_tle_n <= 9) draw_str(ren, mx+6, my-4, e->name, e->cr, e->cg, e->cb, 1);
+    }
+}
+
+/* Night side of the Mercator map: the terminator is where the Sun's
+   elevation is zero, tanφ = −cos(λ−λs)/tanδ.                           */
+static void render_terminator(SDL_Renderer *ren)
+{
+    double dec = asin(fmax(-1.0, fmin(1.0, g_sun.z)));
+    double lon_s = atan2(g_sun.y, g_sun.x) - g_earth_angle;
+    double tand = tan(dec);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 150);
+    const int top = 16, bot = WIN_H - 28;       /* between title and status bars */
+    for (int x = 0; x < MAP_W; x++) {
+        double lon = ((x + 0.5) / MAP_W) * 2.0*PI - PI;
+        double cd = cos(lon - lon_s);
+        int y0 = top, y1 = bot;
+        if (fabs(tand) < 1e-6) {                /* equinox: meridian terminator */
+            if (cd >= 0.0) continue;
+        } else {
+            double phi = atan(-cd / tand);
+            int yt = map_lat_to_py(phi);
+            if (yt < top) yt = top;
+            if (yt > bot) yt = bot;
+            if (dec > 0.0) y0 = yt;             /* night south of terminator */
+            else           y1 = yt;             /* night north of terminator */
+        }
+        if (y1 > y0) { SDL_Rect r = { x, y0, 1, y1 - y0 }; SDL_RenderFillRect(ren, &r); }
+    }
+}
+
+/* Predicted ground tracks (map view): the selected satellite, or every
+   visible one, propagated 2 orbits ahead (max 36 h), drawn dashed.     */
+#define PRED_ORBITS  2.0
+#define PRED_STEP    20.0
+static void render_pred_one(SDL_Renderer *ren, const Sat *s, int use_j2)
+{
+    Prop p = { s->pos, s->vel, s->sg, s->sg_t };
+    double T = orbit_period(s->el->a);
+    double span = fmin(PRED_ORBITS * T, 36.0*3600.0);
+    int n = (int)(span / PRED_STEP);
+    int pxp = 0, pyp = 0; double plon = 0.0; int have = 0;
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren, s->el->cr, s->el->cg, s->el->cb, 150);
+    for (int k = 1; k <= n; k++) {
+        prop_step(&p, PRED_STEP, use_j2);
+        double lat, lon;
+        sat_latlon(p.pos, g_earth_angle + OMEGA_E * k * PRED_STEP, &lat, &lon);
+        int mx = map_lon_to_px(lon), my = map_lat_to_py(lat);
+        if (have && fabs(lon - plon) < PI && ((k / 3) & 1) == 0 && mx < MAP_W && pxp < MAP_W)
+            dline(ren, pxp, pyp, mx, my);
+        pxp = mx; pyp = my; plon = lon; have = 1;
+    }
+}
+static void render_pred_tracks(SDL_Renderer *ren, const Sat sats[NUM_SATS], int selected, int use_j2)
+{
+    if (selected >= 0) { render_pred_one(ren, &sats[selected], use_j2); return; }
+    for (int i = 0; i < NUM_SATS; i++)
+        if (sats[i].visible) render_pred_one(ren, &sats[i], use_j2);
 }
 
 /* ======================================================================
@@ -973,6 +1341,7 @@ static void render_map_view(SDL_Renderer *ren, SDL_Texture *map_tex,
     SDL_RenderSetScale(ren, (float)g_scale, (float)g_scale);
 
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    render_terminator(ren);
 
     /* ── Draw accumulated ground tracks ──────────────────────────── */
     for (int i=0; i<NUM_SATS; i++) {
@@ -1042,8 +1411,10 @@ static void render_map_view(SDL_Renderer *ren, SDL_Texture *map_tex,
                 if (dx*dx+dy*dy<=36)
                     put_px(ren, mpx+dx, mpy+dy);
 
-        /* Filled circle (radius 4) */
-        SDL_SetRenderDrawColor(ren, e->cr, e->cg, e->cb, 255);
+        /* Filled circle (radius 4); darker while in Earth's shadow */
+        int ecl = in_eclipse(s->pos);
+        SDL_SetRenderDrawColor(ren, ecl ? e->cr/2 : e->cr, ecl ? e->cg/2 : e->cg,
+                                    ecl ? e->cb/2 : e->cb, 255);
         SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
         for (int dy=-4; dy<=4; dy++)
             for (int dx=-4; dx<=4; dx++)
@@ -1071,8 +1442,10 @@ static void render_map_view(SDL_Renderer *ren, SDL_Texture *map_tex,
         SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     }
 
-    /* ── GPS constellation dots ────────────────────────────────────── */
+    /* ── GPS constellation dots, imported catalogue, ground stations ── */
     if (show_gps) render_gps_map(ren, earth_angle);
+    render_catalog_map(ren);
+    if (g_show_stn) render_stations_map(ren, sats);
 
     /* ── Footprint circles ──────────────────────────────────────────── */
     if (show_fp) {
@@ -1185,6 +1558,13 @@ static void render_map_view(SDL_Renderer *ren, SDL_Texture *map_tex,
     draw_str(ren, WIN_W-130, legend_y,
              show_fp ? "FP: ON " : "FP: OFF",
              show_fp?80:100, show_fp?200:100, show_fp?80:100, 1);
+    legend_y += 12;
+    draw_str(ren, WIN_W-196, legend_y,
+             g_show_stn ? "ST: ON " : "ST: OFF",
+             g_show_stn?80:100, g_show_stn?200:100, g_show_stn?80:100, 1);
+    draw_str(ren, WIN_W-130, legend_y,
+             g_show_pred ? "PR: ON " : "PR: OFF",
+             g_show_pred?80:100, g_show_pred?200:100, g_show_pred?80:100, 1);
 
     /* ── Bottom status bar ─────────────────────────────────────────── */
     SDL_SetRenderDrawColor(ren, 0,0,0, 190);
@@ -1196,9 +1576,19 @@ static void render_map_view(SDL_Renderer *ren, SDL_Texture *map_tex,
     char buf[160];
     snprintf(buf,sizeof(buf),"SIM: %4.0fD %05.2fH",days,hours);
     draw_str(ren, 10, WIN_H-20, buf, 100,200,120, 1);
+    {
+        time_t tt = (time_t)floor(g_epoch_unix + sim_time);
+        struct tm *tm = gmtime(&tt);
+        if (tm) {
+            snprintf(buf,sizeof(buf),"UTC %04d-%02d-%02d %02d:%02d:%02d",
+                     tm->tm_year+1900, tm->tm_mon+1, tm->tm_mday,
+                     tm->tm_hour, tm->tm_min, tm->tm_sec);
+            draw_str(ren, 130, WIN_H-20, buf, 180,180,220, 1);
+        }
+    }
 
     if (paused)
-        draw_str(ren, 260, WIN_H-20, "PAUSED", 255,200,50, 2);
+        draw_str(ren, 300, WIN_H-20, "PAUSED", 255,200,50, 2);
 
     if (recording) {
         int blink=(frame_count/30)&1;
@@ -1242,7 +1632,7 @@ static void render_earth(uint32_t *px, int stride, int W, int H,
                 double lat=asin(fmax(-1.0,fmin(1.0,N_earth.z)));
                 double lon=atan2(N_earth.y,N_earth.x);
                 int is_land=lm_lookup(lat,lon);
-                double diffuse=fmax(0.0,N_eci.x);
+                double diffuse=fmax(0.0,N_eci.x*g_sun.x+N_eci.y*g_sun.y+N_eci.z*g_sun.z);
                 double light=0.22+0.78*diffuse;
                 double lat_deg=lat*(180.0/PI), abslat=fabs(lat_deg);
                 double fr,fg,fb;
@@ -1401,24 +1791,27 @@ static void render_satellite(SDL_Renderer *ren, const Sat *s,
     int sx=px_x(sv,Rpx),sy=px_y(sv,Rpx);
     if (sx<4||sx>=WIN_W-4||sy<4||sy>=WIN_H-4) return;
     SDL_SetRenderDrawBlendMode(ren,SDL_BLENDMODE_NONE);
-    SDL_SetRenderDrawColor(ren,s->el->cr,s->el->cg,s->el->cb,255);
+    int ecl = in_eclipse(s->pos);          /* dimmed while in Earth's shadow */
+    SDL_SetRenderDrawColor(ren, ecl ? s->el->cr*2/5 : s->el->cr,
+                                ecl ? s->el->cg*2/5 : s->el->cg,
+                                ecl ? s->el->cb*2/5 : s->el->cb, 255);
     dline(ren,sx-4,sy,sx+4,sy);
     dline(ren,sx,sy-4,sx,sy+4);
     dline(ren,sx-3,sy-3,sx+3,sy+3);
     dline(ren,sx+3,sy-3,sx-3,sy+3);
-    SDL_SetRenderDrawColor(ren,255,255,255,255);
+    SDL_SetRenderDrawColor(ren,ecl?110:255,ecl?110:255,ecl?110:255,255);
     SDL_Rect dot={sx-1,sy-1,3,3}; SDL_RenderFillRect(ren,&dot);
 }
 
 /* ======================================================================
    Sun direction indicator (#6)
-   Sun is at ECI +X.  If in front of Earth: draw a star glyph.
+   Sun direction comes from g_sun.  If in front of Earth: draw a star glyph.
    If behind: draw a dimmer indicator at the sphere limb.
    ====================================================================== */
 static void render_sun_indicator(SDL_Renderer *ren, double Rpx,
                                   double view_yaw, double view_pitch)
 {
-    V3 sv = eci_to_view((V3){RE,0,0}, view_yaw, view_pitch); /* sun at ECI +X */
+    V3 sv = eci_to_view(v3scl(g_sun, RE), view_yaw, view_pitch);
     int sx, sy;
     uint8_t alpha;
     if (sv.z >= 0.0) {
@@ -1469,7 +1862,7 @@ static void render_sat_info_panel(SDL_Renderer *ren, int idx,
     const Sat    *s = &sats[idx];
     const OrbEl  *e = s->el;
 
-    int px0=10, py0=90, pw=210, ph=110;
+    int px0=10, py0=90, pw=210, ph=136;
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(ren, 0,0,0, 210);
     SDL_Rect bg={px0,py0,pw,ph}; SDL_RenderFillRect(ren,&bg);
@@ -1497,7 +1890,12 @@ static void render_sat_info_panel(SDL_Renderer *ren, int idx,
     snprintf(buf,sizeof(buf),"INC  %.1f DEG", inc_deg);
     draw_str(ren, px0+6, ly, buf, 180,220,180, 1); ly+=13;
     snprintf(buf,sizeof(buf),"ECC  %.4f", e->e);
-    draw_str(ren, px0+6, ly, buf, 180,220,180, 1); ly+=14;
+    draw_str(ren, px0+6, ly, buf, 180,220,180, 1); ly+=13;
+    int ecl = in_eclipse(s->pos);
+    draw_str(ren, px0+6, ly, ecl ? "SUN  ECLIPSE" : "SUN  LIT",
+             ecl?120:255, ecl?140:220, ecl?200:100, 1); ly+=13;
+    draw_str(ren, px0+6, ly, s->sg ? "MODEL SGP4" : (g_use_j2 ? "MODEL KEPLER+J2" : "MODEL KEPLER"),
+             140,170,140, 1); ly+=14;
     draw_str(ren, px0+6, ly, "CLICK TO DISMISS", 60,80,60, 1);
 }
 
@@ -1516,7 +1914,7 @@ static void render_help_overlay(SDL_Renderer *ren)
     SDL_RenderFillRect(ren, &full);
 
     /* Panel */
-    int pw = 560, ph = 236;
+    int pw = 560, ph = 256;
     int px = (WIN_W - pw) / 2, py = (WIN_H - ph) / 2;
     SDL_SetRenderDrawColor(ren, 10, 18, 30, 240);
     SDL_Rect panel = {px, py, pw, ph};
@@ -1545,13 +1943,15 @@ static void render_help_overlay(SDL_Renderer *ren)
         {"Scroll",     "Zoom in / out"},
         {"Drag",       "Rotate globe (3D)"},
         {"Click sat",  "Show orbital info panel"},
-        {"Drop .tle",  "Import TLE file (replaces sat 8)"},
+        {"T",          "Ground stations + next passes"},
+        {"O",          "Predicted ground track (map)"},
+        {"Drop .tle",  "Import TLE(s): first = sat 8"},
     };
     int nkeys = (int)(sizeof(keys)/sizeof(keys[0]));
     int half  = pw / 2;   /* 280 px per column */
     for (int i = 0; i < nkeys; i++) {
-        int col  = i / 9;               /* 0 = left, 1 = right */
-        int row  = i % 9;
+        int col  = i / 10;              /* 0 = left, 1 = right */
+        int row  = i % 10;
         int kx   = px + col*half + 14;  /* key label x */
         int vx   = px + col*half + 90;  /* value label x */
         int y    = py + 38 + row * 17;
@@ -1574,7 +1974,7 @@ static void render_hud(SDL_Renderer *ren,
 {
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(ren,0,0,0,180);
-    SDL_Rect bg={WIN_W-200,10,190,NUM_SATS*26+88};
+    SDL_Rect bg={WIN_W-200,10,190,NUM_SATS*26+102};
     SDL_RenderFillRect(ren,&bg);
 
     draw_str(ren,WIN_W-196,14,"ORBITS",200,200,200,1);
@@ -1610,14 +2010,19 @@ static void render_hud(SDL_Renderer *ren,
     draw_str(ren,WIN_W-166,ty, show_gps?"ON ":"OFF", show_gps?80:150, show_gps?210:150, show_gps?80:150,1);
     draw_str(ren,WIN_W-134,ty,"FP:",150,150,150,1);
     draw_str(ren,WIN_W-112,ty, show_fp?"ON ":"OFF", show_fp?80:150, show_fp?210:150, show_fp?80:150,1);
+    ty+=14;
+    draw_str(ren,WIN_W-196,ty,"ST:",150,150,150,1);
+    draw_str(ren,WIN_W-172,ty, g_show_stn?"ON ":"OFF", g_show_stn?80:150, g_show_stn?210:150, g_show_stn?80:150,1);
+    draw_str(ren,WIN_W-140,ty,"PR:",150,150,150,1);
+    draw_str(ren,WIN_W-116,ty, g_show_pred?"ON ":"OFF", g_show_pred?80:150, g_show_pred?210:150, g_show_pred?80:150,1);
 
     char buf[160];
     snprintf(buf,sizeof(buf),"SPEED: %gX",time_scale);
     draw_str(ren,10,WIN_H-22,buf,180,220,180,1);
 
-    /* Simulated UTC date (#5): J2000.0 + sim_time */
+    /* Simulated UTC date: epoch + sim_time */
     {
-        time_t t = (time_t)(J2000_UNIX + sim_time);
+        time_t t = (time_t)floor(g_epoch_unix + sim_time);
         struct tm *tm = gmtime(&t);
         if (tm) {
             snprintf(buf,sizeof(buf),"UTC %04d-%02d-%02d %02d:%02d:%02d",
@@ -1709,16 +2114,12 @@ static Sat           g_sats[NUM_SATS];
 static double   g_view_yaw    = 0.2;
 static double   g_view_pitch  = 0.45;
 static double   g_zoom        = ZOOM_INIT;
-static double   g_earth_angle = 0.0;
-static double   g_sim_time    = 0.0;
-static double   g_sim_acc     = 0.0;
 static double   g_time_scale  = 800.0;
 
 static int      g_paused       = 0;
 static int      g_dragging     = 0;
 static int      g_mx_prev      = 0;
 static int      g_my_prev      = 0;
-static int      g_use_j2       = 0;
 static int      g_show_gt      = 0;
 static int      g_map_mode     = 0;
 static int      g_show_gps     = 0;
@@ -1732,10 +2133,56 @@ static int      g_running      = 1;
 static int    g_selected_sat = -1;   /* clicked satellite info panel (-1=none) */
 static int    g_show_help    = 0;    /* H toggles full key-binding overlay      */
 
-/* TLE import: slot NUM_SATS-1 replaced when a .tle file is dropped        */
-static char   g_tle_name[32] = "";
-static int    g_tle_loaded   = 0;
-static OrbEl  g_tle_el;             /* storage for dynamically-loaded TLE    */
+/* Pass-list cache for the selected satellite */
+static Pass   g_passes[MAX_PASSES];
+static int    g_npasses      = 0;
+static int    g_pass_sat     = -1;
+static double g_pass_at      = 0.0;  /* g_sim_time when last computed           */
+static int    g_pass_j2      = 0;
+static int    g_pass_dirty   = 1;
+
+static const OrbEl *slot_el(int i)
+{
+    return (i == NUM_SATS-1 && g_tle_n > 0) ? &g_tle[0].el : &ORBITS[i];
+}
+
+/* Restart the simulation at a given UTC epoch: Earth angle and Sun follow
+   the date; built-in satellites restart from their table elements, TLE
+   satellites are placed where their element sets put them at that instant. */
+static void reset_sim(double epoch_unix)
+{
+    g_epoch_unix = epoch_unix;
+    g_sim_time = 0.0; g_sim_acc = 0.0;
+    g_earth_angle = astro_gmst(epoch_unix);
+    for (int i=0; i<NUM_SATS; i++) sat_init(&g_sats[i], slot_el(i));
+    if (g_tle_n > 0) {
+        Sat *s = &g_sats[NUM_SATS-1];
+        tle_state_at(&g_tle[0], epoch_unix, &s->pos, &s->vel);
+        if (g_tle[0].sgp4_ok) { s->sg = &g_tle[0].sg; s->sg_t = epoch_unix - g_tle[0].rec.epoch_unix; }
+    }
+    for (int j=1; j<g_tle_n; j++) {
+        tle_state_at(&g_tle[j], epoch_unix, &g_cat[j].pos, &g_cat[j].vel);
+        g_cat[j].sg_t = epoch_unix - g_tle[j].rec.epoch_unix;
+    }
+    for (int i=0; i<GPS_N; i++) gps_init(&gps_sats[i], &GPS_ORBITS[i]);
+    sync_sun();
+    g_pass_dirty = 1;
+    g_t_prev = SDL_GetTicks();
+}
+
+static void advance_sim(double dt)
+{
+    for (int i=0; i<NUM_SATS; i++) sat_step(&g_sats[i], dt, g_use_j2, g_earth_angle);
+    for (int i=0; i<GPS_N; i++)    gps_step(&gps_sats[i], dt, g_use_j2);
+    for (int j=1; j<g_tle_n; j++) {
+        Prop p = { g_cat[j].pos, g_cat[j].vel, g_tle[j].sgp4_ok ? &g_tle[j].sg : NULL, g_cat[j].sg_t };
+        prop_step(&p, dt, g_use_j2);
+        g_cat[j].pos = p.pos; g_cat[j].vel = p.vel; g_cat[j].sg_t = p.sg_t;
+    }
+    g_earth_angle += OMEGA_E * dt;
+    g_sim_time    += dt;
+    sync_sun();
+}
 
 /* ======================================================================
    WASM keyboard — shell.html pushes SDL keycodes into window._wkq (a JS
@@ -1754,76 +2201,45 @@ static int wasm_poll_key(void)
 #endif
 
 /* ======================================================================
-   TLE parser — replaces satellite slot NUM_SATS-1 with user's TLE (#8)
+   TLE import — all element sets in the text are validated (line format,
+   checksums, ranges) and loaded.  The first fills satellite slot 8 and
+   sets the simulation epoch; the rest appear as catalogue dots.
+   Mean elements are used as given: SGP4 for near-Earth sets, Kepler (+J2)
+   for deep-space ones.
    ====================================================================== */
-static void load_tle(const char *text)
+static void tle_load_text(const char *text)
 {
-    /* Scan lines; identify title, line 1, line 2 by first character */
-    char lines[3][80]; int nlines=0;
-    const char *p = text;
-    while (*p && nlines < 3) {
-        const char *end = p;
-        while (*end && *end != '\n' && *end != '\r') end++;
-        int len = (int)(end - p);
-        if (len > 0 && len < 80) {
-            strncpy(lines[nlines], p, (size_t)len);
-            lines[nlines][len] = '\0';
-            nlines++;
-        }
-        p = end;
-        while (*p == '\n' || *p == '\r') p++;
-    }
+    static TleRec recs[TLE_MAX];
+    char err[48];
+    int n = tle_parse_set(text, recs, TLE_MAX, err, sizeof err);
+    if (n == 0) { set_status("TLE: %s", err[0] ? err : "NOTHING LOADED"); return; }
 
-    const char *l2 = NULL;
-    strncpy(g_tle_name, "TLE SAT", sizeof(g_tle_name)-1);
-    for (int i=0; i<nlines; i++) {
-        if (lines[i][0] == '2' && lines[i][1] == ' ') l2 = lines[i];
-        if (lines[i][0] != '1' && lines[i][0] != '2' && lines[i][0] != '\0') {
-            strncpy(g_tle_name, lines[i], sizeof(g_tle_name)-1);
-            /* Trim trailing whitespace */
-            for (int j=(int)strlen(g_tle_name)-1; j>=0; j--) {
-                if (g_tle_name[j]==' '||g_tle_name[j]=='\r'||g_tle_name[j]=='\t')
-                    g_tle_name[j]='\0';
-                else break;
-            }
-        }
-    }
-    if (!l2) { fprintf(stderr,"TLE: no line 2 found\n"); return; }
+    for (int i=0; i<n; i++) tle_make(&g_tle[i], &recs[i], i);
+    g_tle_n = n;
+    g_selected_sat = -1;
+    reset_sim(g_tle[0].rec.epoch_unix);
 
-    /* Parse TLE line 2:
-       2 NNNNN III.IIII RRR.RRRR EEEEEEE WWW.WWWW MMM.MMMM NN.NNNNNNNNRRRRRN */
-    int satnum, rev;
-    double inc, raan, ecc_raw, omega, M0, n;
-    if (sscanf(l2+2, "%5d %8lf %8lf %7lf %8lf %8lf %11lf%5d",
-               &satnum, &inc, &raan, &ecc_raw, &omega, &M0, &n, &rev) < 7) {
-        fprintf(stderr,"TLE: parse failed\n"); return;
-    }
-    double ecc = ecc_raw * 1e-7;           /* implicit decimal */
-    double n_rad = n * 2.0*PI / 86400.0;   /* rev/day → rad/s */
-    double a = cbrt(GM / (n_rad*n_rad));   /* vis-viva */
-
-    g_tle_el.a     = a;
-    g_tle_el.e     = ecc;
-    g_tle_el.inc   = inc   * DEG;
-    g_tle_el.Omega = raan  * DEG;
-    g_tle_el.omega = omega * DEG;
-    g_tle_el.M0    = M0    * DEG;
-    g_tle_el.name  = g_tle_name;
-    g_tle_el.cr    = 255;
-    g_tle_el.cg    = 220;
-    g_tle_el.cb    = 100;
-
-    int slot = NUM_SATS - 1;
-    g_sats[slot].el = &g_tle_el;
-    el_to_state(&g_tle_el, &g_sats[slot].pos, &g_sats[slot].vel);
-    g_sats[slot].trail_head = 0; g_sats[slot].trail_cnt  = 0; g_sats[slot].trail_ctr = 0;
-    g_sats[slot].gt_head    = 0; g_sats[slot].gt_cnt     = 0;
-    g_sats[slot].visible    = 1;
-    g_tle_loaded = 1;
-
-    printf("TLE loaded: %s  a=%.0f km  e=%.5f  i=%.2f deg  T=%.1f min\n",
-           g_tle_name, a/1000.0, ecc, inc, orbit_period(a)/60.0);
+    char msg[96];
+    int len = snprintf(msg, sizeof msg, "TLE: %d LOADED  %.24s", n, g_tle[0].rec.name);
+    if (!g_tle[0].sgp4_ok && len < (int)sizeof msg - 24)
+        len += snprintf(msg+len, sizeof msg - (size_t)len, "  KEPLER (DEEP SPACE)");
+    if (err[0] && len < (int)sizeof msg - 4)
+        snprintf(msg+len, sizeof msg - (size_t)len, "  SKIPPED: %.20s", err);
+    set_status("%s", msg);
 }
+
+#ifndef __EMSCRIPTEN__
+static void tle_load_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) { set_status("TLE: CANNOT OPEN FILE"); return; }
+    static char buf[TLE_BUF];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    tle_load_text(buf);
+}
+#endif
 
 /* ======================================================================
    Key handler — shared between SDL event path (native + WASM SDL events)
@@ -1855,6 +2271,7 @@ static void process_key(SDL_Keycode sym)
         g_time_scale = fmax(g_time_scale/2.0, 1.0); break;
     case SDLK_j:
         g_use_j2 = !g_use_j2;
+        g_pass_dirty = 1;
         printf("J2: %s\n", g_use_j2 ? "ON" : "OFF"); break;
     case SDLK_c:  g_show_gps = !g_show_gps; break;
     case SDLK_f:  g_show_fp  = !g_show_fp;  break;
@@ -1868,30 +2285,19 @@ static void process_key(SDL_Keycode sym)
         else              { video_stop(); g_recording=0; }
 #endif
         break;
-    /* Epoch skip: ] = fast-forward one sidereal day; [ = reset to t=0 (#7) */
+    /* Epoch skip: ] = fast-forward one sidereal day; [ = back to the start epoch */
     case SDLK_RIGHTBRACKET: {
         int steps = (int)(SIDEREAL_DAY / DT_PHYS + 0.5);
-        for (int s=0; s<steps; s++) {
-            for (int i=0; i<NUM_SATS; i++)
-                sat_step(&g_sats[i], DT_PHYS, g_use_j2, g_earth_angle);
-            for (int i=0; i<GPS_N; i++)
-                gps_step(&gps_sats[i], DT_PHYS, g_use_j2);
-            g_earth_angle += OMEGA_E * DT_PHYS;
-            g_sim_time    += DT_PHYS;
-        }
+        for (int s=0; s<steps; s++) advance_sim(DT_PHYS);
+        g_pass_dirty = 1;
         printf("Epoch +1 sidereal day (t=%.1f h)\n", g_sim_time/3600.0);
         break; }
     case SDLK_LEFTBRACKET:
-        /* Reset simulation to t=0 */
-        for (int i=0; i<NUM_SATS; i++) {
-            const OrbEl *el = (i==NUM_SATS-1 && g_tle_loaded) ? &g_tle_el : &ORBITS[i];
-            sat_init(&g_sats[i], el);
-        }
-        for (int i=0; i<GPS_N; i++) gps_init(&gps_sats[i], &GPS_ORBITS[i]);
-        g_earth_angle = 0.0; g_sim_time = 0.0; g_sim_acc = 0.0;
-        g_t_prev = SDL_GetTicks();
+        reset_sim(g_epoch_unix);
         printf("Epoch reset to t=0\n");
         break;
+    case SDLK_t:  g_show_stn  = !g_show_stn;  break;
+    case SDLK_o:  g_show_pred = !g_show_pred; break;
     case SDLK_1: case SDLK_2: case SDLK_3: case SDLK_4:
     case SDLK_5: case SDLK_6: case SDLK_7: case SDLK_8: {
         int idx = sym - SDLK_1;
@@ -1911,6 +2317,123 @@ static void process_key(SDL_Keycode sym)
     default: break;
     }
 }
+
+/* ======================================================================
+   Pass list for the selected satellite (T) and status line
+   ====================================================================== */
+static void refresh_passes(void)
+{
+    if (!g_show_stn || g_selected_sat < 0) { g_npasses = 0; g_pass_sat = -1; return; }
+    if (!g_pass_dirty && g_pass_sat == g_selected_sat && g_pass_j2 == g_use_j2 &&
+        fabs(g_sim_time - g_pass_at) < 3600.0) return;
+    const Sat *s = &g_sats[g_selected_sat];
+    g_npasses  = predict_passes(s->pos, s->vel, s->sg, s->sg_t, g_earth_angle,
+                                g_use_j2, g_passes, MAX_PASSES);
+    g_pass_sat = g_selected_sat; g_pass_at = g_sim_time;
+    g_pass_j2  = g_use_j2;       g_pass_dirty = 0;
+}
+
+static void render_pass_panel(SDL_Renderer *ren)
+{
+    if (!g_show_stn || g_selected_sat < 0) return;
+    refresh_passes();
+    double age = g_sim_time - g_pass_at;
+    int shown = 0;
+    Pass rows[MAX_PASSES];
+    for (int i = 0; i < g_npasses; i++) {
+        double aos = g_passes[i].aos - age, los = g_passes[i].los - age;
+        if (los <= 0.0) continue;                       /* already over */
+        rows[shown] = g_passes[i]; rows[shown].aos = aos; rows[shown].los = los;
+        shown++;
+    }
+    int px0 = 10, py0 = 90 + 136 + 6, pw = 210;
+    int ph = 26 + (shown ? shown : 1) * 13;
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 210);
+    SDL_Rect bg = { px0, py0, pw, ph }; SDL_RenderFillRect(ren, &bg);
+    SDL_SetRenderDrawColor(ren, 90, 220, 140, 150); SDL_RenderDrawRect(ren, &bg);
+    draw_str(ren, px0+6, py0+6, "NEXT PASSES  EL>5 DEG", 90, 220, 140, 1);
+    int y = py0 + 20;
+    if (!shown) draw_str(ren, px0+6, y, "NONE IN 24 H", 150, 150, 150, 1);
+    for (int i = 0; i < shown; i++, y += 13) {
+        char when[12], buf[48];
+        if (rows[i].aos <= 0.0) snprintf(when, sizeof when, "NOW");
+        else if (rows[i].aos < 3600.0) snprintf(when, sizeof when, "%dM", (int)(rows[i].aos/60.0));
+        else snprintf(when, sizeof when, "%dH%02d", (int)(rows[i].aos/3600.0),
+                      (int)fmod(rows[i].aos/60.0, 60.0));
+        snprintf(buf, sizeof buf, "%-11.11s %-5s %2dM EL%02d", STATIONS[rows[i].stn].name, when,
+                 (int)((rows[i].los - fmax(rows[i].aos, 0.0)) / 60.0 + 0.5), (int)rows[i].maxel);
+        draw_str(ren, px0+6, y, buf, rows[i].aos <= 0.0 ? 255 : 170, 255, rows[i].aos <= 0.0 ? 160 : 190, 1);
+    }
+}
+
+static void render_status(SDL_Renderer *ren)
+{
+    if (SDL_GetTicks() >= g_status_until || !g_status[0]) return;
+    int w = (int)strlen(g_status) * 6 + 12;
+    int x = (WIN_W - 200 - w) / 2;
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 210);
+    SDL_Rect bg = { x, 22, w, 17 }; SDL_RenderFillRect(ren, &bg);
+    SDL_SetRenderDrawColor(ren, 255, 200, 60, 160); SDL_RenderDrawRect(ren, &bg);
+    draw_str(ren, x + 6, 27, g_status, 255, 215, 90, 1);
+}
+
+/* ======================================================================
+   Shareable state in the URL hash (browser build only).
+   e.g.  #s=3200&j=1&v=ff&p=0&m=1&c=1&f=0&g=0&t=1&o=1&z=0.300&a=0.200&b=0.450
+   Loaded once at start-up, then kept current with history.replaceState, so
+   the address bar can be copied at any time.  TLE data is not stored.
+   ====================================================================== */
+#ifdef __EMSCRIPTEN__
+static int g_epoch_from_hash = 0;
+
+static void hash_apply(const char *h, double *epoch)
+{
+    char tmp[200]; snprintf(tmp, sizeof tmp, "%s", h);
+    for (char *tok = strtok(tmp, "&"); tok; tok = strtok(NULL, "&")) {
+        char *eq = strchr(tok, '='); if (!eq) continue;
+        *eq = '\0'; const char *k = tok, *v = eq + 1;
+        double x = atof(v);
+        if      (!strcmp(k, "s")) g_time_scale = fmax(1.0, fmin(1e6, x));
+        else if (!strcmp(k, "j")) g_use_j2    = x != 0.0;
+        else if (!strcmp(k, "m")) g_map_mode  = x != 0.0;
+        else if (!strcmp(k, "g")) g_show_gt   = x != 0.0;
+        else if (!strcmp(k, "c")) g_show_gps  = x != 0.0;
+        else if (!strcmp(k, "f")) g_show_fp   = x != 0.0;
+        else if (!strcmp(k, "t")) g_show_stn  = x != 0.0;
+        else if (!strcmp(k, "o")) g_show_pred = x != 0.0;
+        else if (!strcmp(k, "z")) g_zoom      = fmax(ZOOM_MIN, fmin(ZOOM_MAX, x));
+        else if (!strcmp(k, "a")) g_view_yaw  = x;
+        else if (!strcmp(k, "b")) g_view_pitch= fmax(-PI/2+0.05, fmin(PI/2-0.05, x));
+        else if (!strcmp(k, "e") && x > 0.0) { *epoch = x; g_epoch_from_hash = 1; }
+        else if (!strcmp(k, "v")) {
+            unsigned m = (unsigned)strtoul(v, NULL, 16);
+            for (int i = 0; i < NUM_SATS; i++) g_sats[i].visible = (int)((m >> i) & 1u);
+        }
+    }
+}
+
+static void hash_publish(void)
+{
+    static char last[200];
+    char buf[200];
+    unsigned mask = 0;
+    for (int i = 0; i < NUM_SATS; i++) if (g_sats[i].visible) mask |= 1u << i;
+    int n = snprintf(buf, sizeof buf,
+        "s=%g&j=%d&v=%02x&m=%d&g=%d&c=%d&f=%d&t=%d&o=%d&z=%.3f&a=%.3f&b=%.3f",
+        g_time_scale, g_use_j2, mask, g_map_mode, g_show_gt, g_show_gps, g_show_fp,
+        g_show_stn, g_show_pred, g_zoom, g_view_yaw, g_view_pitch);
+    if (g_epoch_from_hash) snprintf(buf + n, sizeof buf - (size_t)n, "&e=%.0f", g_epoch_unix);
+    if (!strcmp(buf, last)) return;
+    snprintf(last, sizeof last, "%s", buf);
+    EM_ASM({
+        var p = $0, s = '';
+        while (HEAPU8[p]) s += String.fromCharCode(HEAPU8[p++]);
+        try { history.replaceState(null, '', '#' + s); } catch (e) {}
+    }, buf);
+}
+#endif
 
 /* ======================================================================
    Resolution management
@@ -1986,6 +2509,10 @@ static void maybe_snapshot(void) {
             g_paused = 1;                  /* deterministic frame */
             const char *keys = getenv("EARTH_ORBIT_SNAPSHOT_KEYS");
             for (; keys && *keys; keys++) process_key((SDL_Keycode)*keys);
+            const char *adv = getenv("EARTH_ORBIT_SNAPSHOT_ADVANCE");   /* sim seconds */
+            if (adv) for (double t = atof(adv); t > 0.0; t -= DT_PHYS) advance_sim(DT_PHYS);
+            const char *sel = getenv("EARTH_ORBIT_SNAPSHOT_SELECT");    /* 0-based sat */
+            if (sel) g_selected_sat = atoi(sel);
         }
     }
     if (!path || ++frames < 30) return;
@@ -2036,19 +2563,23 @@ static void main_loop(void)
             g_zoom  = fmax(ZOOM_MIN, fmin(ZOOM_MAX, g_zoom));
         }
     }
-    /* ── TLE drag-and-drop (#8) ─────────────────────── */
+    /* ── TLE drag-and-drop: shell.html leaves the file text in window._tleText.
+       Bytes are copied straight into the wasm heap (ASCII only) so no
+       runtime helper (stringToUTF8) has to be exported.                  */
     {
+        static char tle_buf[TLE_BUF];
         int has_tle = EM_ASM_INT(
             return (window._tleText !== undefined) ? 1 : 0;
         );
         if (has_tle) {
-            char buf[600];
             EM_ASM({
                 var s = window._tleText || "";
-                stringToUTF8(s.substring(0,595), $0, 596);
+                var n = Math.min(s.length, $1 - 1);
+                for (var i = 0; i < n; i++) HEAPU8[$0 + i] = s.charCodeAt(i) & 127;
+                HEAPU8[$0 + n] = 0;
                 window._tleText = undefined;
-            }, buf);
-            load_tle(buf);
+            }, tle_buf, TLE_BUF);
+            tle_load_text(tle_buf);
         }
     }
 #endif
@@ -2071,6 +2602,12 @@ static void main_loop(void)
             emscripten_cancel_main_loop();
 #endif
             break;
+#ifndef __EMSCRIPTEN__
+        case SDL_DROPFILE:
+            tle_load_file(ev.drop.file);
+            SDL_free(ev.drop.file);
+            break;
+#endif
         case SDL_KEYDOWN:
 #ifndef __EMSCRIPTEN__
             /* In WASM, keys are handled by wasm_poll_key() above.
@@ -2149,13 +2686,8 @@ static void main_loop(void)
         g_sim_acc += g_time_scale * dt_real;
         int steps = 0;
         while (g_sim_acc >= DT_PHYS && steps < 600) {
-            for (int i=0; i<NUM_SATS; i++)
-                sat_step(&g_sats[i], DT_PHYS, g_use_j2, g_earth_angle);
-            for (int i=0; i<GPS_N; i++)
-                gps_step(&gps_sats[i], DT_PHYS, g_use_j2);
-            g_earth_angle += OMEGA_E * DT_PHYS;
-            g_sim_time    += DT_PHYS;
-            g_sim_acc     -= DT_PHYS;
+            advance_sim(DT_PHYS);
+            g_sim_acc -= DT_PHYS;
             steps++;
         }
         if (g_sim_acc > DT_PHYS) g_sim_acc = 0.0;
@@ -2170,8 +2702,10 @@ static void main_loop(void)
                         g_earth_angle, g_sim_time, g_paused,
                         g_use_j2, g_show_gps, g_show_fp,
                         g_recording, g_frame_count);
+        if (g_show_pred) render_pred_tracks(g_ren, g_sats, g_selected_sat, g_use_j2);
         if (g_selected_sat >= 0)
             render_sat_info_panel(g_ren, g_selected_sat, g_sats);
+        render_pass_panel(g_ren);
     } else {
         for (int i=0; i<N_STARS; i++) {
             SDL_SetRenderDrawColor(g_ren, star_b[i],star_b[i],star_b[i],255);
@@ -2211,6 +2745,8 @@ static void main_loop(void)
         }
 
         if (g_show_gps) render_gps_3d(g_ren, Rpx, g_view_yaw, g_view_pitch);
+        render_catalog_3d(g_ren, Rpx, g_view_yaw, g_view_pitch);
+        if (g_show_stn) render_stations_3d(g_ren, Rpx, g_view_yaw, g_view_pitch, g_sats);
 
         for (int i=0; i<NUM_SATS; i++)
             if (g_sats[i].visible)
@@ -2224,8 +2760,10 @@ static void main_loop(void)
 
         if (g_selected_sat >= 0)
             render_sat_info_panel(g_ren, g_selected_sat, g_sats);
+        render_pass_panel(g_ren);
     }
 
+    render_status(g_ren);
     if (g_show_help) render_help_overlay(g_ren);
 
     if (g_recording) video_frame(g_ren);
@@ -2234,12 +2772,42 @@ static void main_loop(void)
     maybe_snapshot();
 #endif
     g_frame_count++;
+#ifdef __EMSCRIPTEN__
+    if ((g_frame_count & 31u) == 0) hash_publish();
+#endif
 }
 
 /* ======================================================================
    Main
    ====================================================================== */
-int main(void) {
+int main(int argc, char **argv) {
+    /* Start epoch: current UTC unless overridden.  Snapshot runs (headless
+       screenshots) default to a fixed date so they are reproducible.     */
+    double start_epoch = (double)time(NULL);
+#ifndef __EMSCRIPTEN__
+    const char *arg_tle = NULL;
+    {
+        const char *env = getenv("EARTH_ORBIT_EPOCH");
+        if (env && !astro_parse_iso(env, &start_epoch))
+            fprintf(stderr, "EARTH_ORBIT_EPOCH: expected YYYY-MM-DD[THH:MM[:SS]]\n");
+        else if (!env && getenv("EARTH_ORBIT_SNAPSHOT"))
+            astro_parse_iso("2026-06-21T12:00:00", &start_epoch);
+        for (int i = 1; i < argc; i++) {
+            if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+                printf("usage: %s [--epoch YYYY-MM-DD[THH:MM[:SS]]] [elements.tle]\n"
+                       "  --epoch  start at this UTC time (default: now)\n"
+                       "  a TLE file (2- or 3-line sets) may also be dropped on the window\n", argv[0]);
+                return 0;
+            } else if (!strcmp(argv[i], "--epoch") && i + 1 < argc) {
+                if (!astro_parse_iso(argv[++i], &start_epoch)) {
+                    fprintf(stderr, "bad --epoch value\n"); return 1;
+                }
+            } else arg_tle = argv[i];
+        }
+    }
+#else
+    (void)argc; (void)argv;
+#endif
     if (SDL_Init(SDL_INIT_VIDEO) < 0) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1;
     }
@@ -2294,10 +2862,23 @@ int main(void) {
 
     build_stars();
 
-    for (int i=0; i<NUM_SATS; i++) sat_init(&g_sats[i], &ORBITS[i]);
-    for (int i=0; i<GPS_N;     i++) gps_init(&gps_sats[i], &GPS_ORBITS[i]);
-
-    g_t_prev = SDL_GetTicks();
+#ifdef __EMSCRIPTEN__
+    char hash_buf[200];
+    EM_ASM({
+        var h = (location.hash || '').substring(1);
+        var n = Math.min(h.length, $1 - 1);
+        for (var i = 0; i < n; i++) HEAPU8[$0 + i] = h.charCodeAt(i) & 127;
+        HEAPU8[$0 + n] = 0;
+    }, hash_buf, (int)sizeof hash_buf);
+    hash_apply(hash_buf, &start_epoch);       /* epoch + view/feature settings */
+#endif
+    reset_sim(start_epoch);
+#ifdef __EMSCRIPTEN__
+    hash_apply(hash_buf, &start_epoch);       /* per-satellite visibility needs g_sats */
+#endif
+#ifndef __EMSCRIPTEN__
+    if (arg_tle) tle_load_file(arg_tle);
+#endif
 
 #ifdef __EMSCRIPTEN__
     /* Hand control to the browser event loop.
