@@ -1926,7 +1926,7 @@ static void render_help_overlay(SDL_Renderer *ren)
         {"C",          "Toggle GPS constellation"},
         {"F",          "Toggle footprint circles"},
         {"]",          "Fast-forward one sidereal day"},
-        {"[",          "Reset to epoch t=0"},
+        {"[",          "Restart at start epoch"},
         {"H",          "Show / hide this help"},
         {"V",          "Start / stop video capture"},
         {"Q / Esc",    "Quit"},

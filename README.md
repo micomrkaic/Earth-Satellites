@@ -1,10 +1,17 @@
 # Earth Satellite Orbit Simulation
 
-A real-time 3D orbital mechanics simulation written in C with SDL2. Renders a
-raycast Earth sphere with Lambert shading and a day/night terminator, eight
-named satellites spanning the full range of orbit families, an optional full
-24-satellite GPS constellation, satellite coverage footprint circles, and a
-Mercator ground track monitor rendered from Natural Earth 1:50m geodata.
+A real-time 3D orbital mechanics simulation written in C with SDL2 (about
+2 900 lines plus two small dependency-free headers). It renders a raycast Earth
+lit by the real Sun for the simulated date, eight named satellites spanning the
+orbit families, a 24-satellite GPS constellation, coverage footprints, a Mercator
+ground-track monitor built from Natural Earth 1:50m geodata, real element sets
+(TLE) propagated with SGP4, ground-station pass prediction and Earth-shadow
+eclipses. It runs natively and in the browser (WebAssembly).
+
+Browser build: once GitHub Pages is enabled (Settings → Pages → Source:
+*GitHub Actions*) it is published at
+<https://micomrkaic.github.io/Earth-Satellites/> by `.github/workflows/build.yml`;
+the same workflow produces the itch.io zip as a downloadable artifact.
 
 ![Simulation screenshot placeholder](screenshot.png)
 
@@ -13,8 +20,10 @@ Mercator ground track monitor rendered from Natural Earth 1:50m geodata.
 ## Features
 
 - **Raycast Earth renderer** — per-pixel sphere with land/ocean distinction,
-  polar ice caps, lat/lon grid, atmospheric limb glow, and a physically correct
-  day/night terminator (sun fixed at ECI +X).
+  polar ice caps, lat/lon grid, atmospheric limb glow. The Sun follows the
+  simulated calendar date (declination ±23.4°, so seasons are real) and the Earth
+  is rotated by true sidereal time, so day/night, the terminator on the map and
+  the HUD UTC clock agree. The simulation starts at the current UTC time.
 
 - **Mercator ground track monitor** (`P`) — full-screen mission-control style
   map built from Natural Earth 1:50m coastlines and country borders. Shows each
@@ -33,7 +42,7 @@ Mercator ground track monitor rendered from Natural Earth 1:50m geodata.
   | 5 | POLAR | 7 000 | 0 | 90° | 90° | True polar LEO, 629 km |
   | 6 | MEO/GPS | 26 560 | 0 | 55° | 160° | GPS representative, ~12 h period |
   | 7 | TUNDRA | 42 164 | 0.27 | 63.4° | 180° | Apogee over North America (~90°W) |
-  | 8 | SSO | 7 178 | 0 | 98.7° | 130° | Sun-synchronous, 807 km |
+  | 8 | SSO | 7 178 | 0 | 98.6° | 130° | Sun-synchronous (node precesses ≈ +0.99°/day with J2), 807 km. Replaced by the first TLE when one is loaded |
 
 - **Full GPS constellation** (`C`) — 24-satellite Walker 24/6/2 configuration:
   6 orbital planes (Ω = 0°–300° in 60° steps), 4 satellites per plane spaced
@@ -55,7 +64,31 @@ Mercator ground track monitor rendered from Natural Earth 1:50m geodata.
 
 - **J2 oblateness perturbation** (`J`) — toggleable zonal harmonic
   acceleration; makes SSO precess correctly, LEO nodes regress, and Molniya
-  apogee rotate.
+  apogee rotate. Uses the equatorial radius 6 378.137 km (the rendering keeps
+  the 6 371 km mean radius).
+
+- **TLE import with SGP4** — drop one or more 2- or 3-line element sets on the
+  window (browser, or desktop: drop a file or pass it as an argument). Sets are
+  validated (line format, checksums, ranges). The first replaces satellite 8
+  and its epoch becomes the simulation epoch (Earth angle and Sun are set from
+  it); the others appear as catalogue dots. Near-Earth sets (period < 225 min)
+  use SGP4 from their own epoch; deep-space sets fall back to Kepler + J2
+  because SDP4 is not implemented. See *TLE notes* below.
+
+- **Ground stations and passes** (`T`) — six stations; select a satellite
+  (click it) to list its next passes over them within 24 h (time to AOS,
+  duration, maximum elevation, 5° mask).
+
+- **Eclipse** — satellites dim in Earth's shadow (cylindrical umbra model); the
+  info panel shows `SUN LIT` / `SUN ECLIPSE`.
+
+- **Predicted ground track** (`O`, map view) — dashed track of the selected
+  satellite (or all visible ones) for the next two orbits.
+
+- **Shareable state** (browser) — the URL hash holds speed, J2, toggles, view and
+  zoom, e.g. `#s=3200&j=1&m=1&t=1&o=1`; copy the address bar to share a view.
+  (On itch.io the page runs inside an iframe, so only the Pages build gives a
+  copyable address.)
 
 - **Ground track display** (`G`, 3D mode) — sub-satellite point on sphere
   surface with nadir line.
@@ -98,20 +131,29 @@ Mercator ground track monitor rendered from Natural Earth 1:50m geodata.
 ```bash
 make            # builds ./earth_orbit  (runs gen_map_data.py on first build)
 make run        # builds and launches
-make clean      # removes the binary
-make distclean  # removes binary, map_data.h, and downloaded tarball
+make check      # unit + integration tests under AddressSanitizer / UBSan
+make wasm       # browser build into web/ (needs an activated emsdk)
+make zip        # earth_orbit_web.zip for itch.io
+make pages      # single-file browser build into docs/ (git-ignored; CI publishes it)
+make clean      # removes the binary, tests and web output
+make distclean  # also removes map_data.h and the downloaded tarball
 ```
+
+`make check` runs `tests/test_astro.c` (SGP4 against Vallado's reference case 00005,
+GMST, Sun position, TLE parser) and `tests/test_sim.c` (pass prediction against a
+1 s brute-force scan, sun-synchronous node precession, TLE hand-off, eclipse geometry).
 
 On the first build, `make` runs `gen_map_data.py` which downloads the
 `world-atlas@2.0.2` npm package (~2 MB, cached as `world-atlas-2.0.2.tgz`)
-and generates `map_data.h` (~1.8 MB) containing Natural Earth 1:50m coastline
+(its SHA-512 is pinned in the script and checked on every run) and generates
+`map_data.h` (~1.8 MB) containing Natural Earth 1:50m coastline
 and country border coordinates as flat C arrays. Subsequent builds skip this
 step entirely.
 
 Direct compile (requires `map_data.h` to already exist):
 
 ```bash
-gcc -O2 -std=c17 -o earth_orbit earth_orbit.c $(sdl2-config --cflags --libs) -lm
+gcc -O2 -std=c17 -Wall -Wextra earth_orbit.c -o earth_orbit $(sdl2-config --cflags --libs) -lm
 ```
 
 ---
@@ -132,11 +174,21 @@ gcc -O2 -std=c17 -o earth_orbit earth_orbit.c $(sdl2-config --cflags --libs) -lm
 | `C` | Toggle full 24-satellite GPS constellation |
 | `F` | Toggle coverage footprint circles |
 | `P` | Toggle Mercator ground track map / 3D sphere view |
-| `V` | Start / stop MP4 video capture |
+| `T` | Ground stations + next passes of the selected satellite |
+| `O` | Predicted ground track (map view) |
+| `[` / `]` | Restart at the start epoch / skip one sidereal day |
+| `H` | Key-binding overlay |
+| Click satellite | Info panel (altitude, speed, period, inclination, eccentricity, sun/eclipse, model) |
+| Drop `.tle` | Import element sets (see above) |
+| `V` | Start / stop MP4 video capture (desktop) |
 | `Q` / `Esc` | Quit |
 
 Speed range: 1× – 1 000 000×. At the default 800×, one GEO orbit takes about
-13 s of wall time.
+13 s of wall time. Browser shortcuts (Ctrl/Cmd/Alt + key) are left to the browser.
+
+Desktop command line: `./earth_orbit [--epoch YYYY-MM-DD[THH:MM[:SS]]] [elements.tle]`
+(also `EARTH_ORBIT_EPOCH`). Without `--epoch` the simulation starts at the
+current UTC time.
 
 ---
 
@@ -182,14 +234,15 @@ a = −(GM / r³) · r⃗
 With J2 enabled, the zonal harmonic correction is added:
 
 ```
-factor = (3/2) · J₂ · GM · Rₑ² / r⁵
+factor = −(3/2) · J₂ · GM · Rₑ² / r⁵
 
 aₓ += factor · x · (1 − 5z²/r²)
 aᵧ += factor · y · (1 − 5z²/r²)
 a_z += factor · z · (3 − 5z²/r²)
 ```
 
-where J₂ = 1.08263 × 10⁻³, Rₑ = 6 371 000 m, GM = 3.986004418 × 10¹⁴ m³/s².
+where J₂ = 1.08263 × 10⁻³, Rₑ = 6 378 137 m, GM = 3.986004418 × 10¹⁴ m³/s².
+(`tests/test_sim.c` checks the sign: the SSO node must precess *eastward* at ≈ 0.99°/day.)
 
 ### Initial conditions
 
@@ -229,8 +282,40 @@ Representative values at ε = 5°:
 
 ### Earth rotation
 
-`θ += Ω_E · dt` per physics step (Ω_E = 7.292115 × 10⁻⁵ rad/s), keeping
-ground tracks and the Mercator map in sync with inertial satellite positions.
+θ starts at the Greenwich mean sidereal time of the start epoch and advances
+`θ += Ω_E · dt` per physics step (Ω_E = 7.2921159 × 10⁻⁵ rad/s), keeping ground
+tracks and the Mercator map in sync with inertial satellite positions.
+
+### Sun and eclipses
+
+The Sun direction comes from the low-precision Almanac formulae (mean longitude
+and anomaly, ecliptic longitude with the equation of centre, obliquity 23.44°),
+accurate to ~0.01°, evaluated at `epoch + sim_time`. A satellite is in eclipse
+when it is on the night side and its distance from the Earth–Sun axis is below
+Rₑ (cylindrical umbra; no penumbra, no atmosphere).
+
+### Ground stations and passes
+
+A station is a fixed Earth-fixed unit vector rotated to ECI by θ. Elevation is
+`asin(r̂ᵤₚ · (r_sat − Rₑ r̂ᵤₚ)/|…|)` on a spherical Earth. A copy of the selected
+satellite is propagated 24 h with a 10 s step; AOS/LOS are linearly interpolated
+and the maximum elevation is refined with a parabola through the three samples
+around the peak. Stations: Svalbard, Fairbanks, Wallops, Kourou, Hartebeesthoek,
+Canberra (edit `STATIONS[]`).
+
+### TLE notes
+
+* Parsed by column, with the mod-10 checksum, matching catalogue numbers, and range
+  checks (n, e, i, angles, perigee above the surface). A bad file never replaces
+  the current satellite; the reason is shown in the status line.
+* Near-Earth sets use `sgp4.h` (WGS-72 constants, TEME frame — treated as the
+  simulator's inertial frame), propagated from the TLE's own epoch.
+* Deep-space sets (≥ 225 min: GPS, GEO, Molniya) are *not* SGP4/SDP4: the mean
+  elements are used as Keplerian elements (Kozai mean motion → `a`), advanced by
+  the mean motion to the start time, then integrated with optional J2. Expect
+  errors of tens of km after days. The status line says `KEPLER (DEEP SPACE)`.
+* Only the first set gets full trail/ground-track treatment; the others are plain
+  markers (labelled when there are nine or fewer).
 
 ---
 
@@ -250,7 +335,8 @@ Per frame:
   6. [G] Draw ground track dots + nadir lines on sphere surface
   7. [F] Draw footprint circles on Earth surface (main sats + GPS if C)
   8. [C] Draw GPS constellation dots (diamond markers, colour per plane)
-  9. Draw named satellite trails + star-shaped markers
+  9. Draw named satellite trails + star-shaped markers (dimmed in eclipse);
+     [T] ground stations, imported catalogue dots
  10. Draw HUD (legend, status bar, controls hint)
  11. [V] SDL_RenderReadPixels → write RGB24 frame to ffmpeg pipe
  12. SDL_RenderPresent
@@ -266,7 +352,7 @@ Startup (once):
   4. Upload to static SDL_Texture (never redrawn)
 
 Per frame:
-  1. Blit static map texture into left 1 000 px (panel excluded)
+  1. Blit static map texture into left 1 000 px (panel excluded), shade the night side
   2. Draw ground track history with age-based alpha fade
      — GT_BREAK sentinels prevent lines across toggle-off gaps
      — antimeridian-crossing segments skipped
@@ -332,14 +418,20 @@ ffplay earth_orbit_YYYYMMDD_HHMMSS.mp4
 ## File structure
 
 ```
-earth_orbit.c         — complete simulation (~1 510 lines, single translation unit)
-gen_map_data.py       — downloads world-atlas tarball, generates map_data.h
-Makefile              — build rules, map_data.h dependency
-README.md             — this file
+earth_orbit.c         — simulation, rendering, UI (single translation unit)
+astro.h               — calendar, GMST, Sun position, TLE parser (no SDL)
+sgp4.h                — near-Earth SGP4 propagator (no dependencies)
+shell.html            — Emscripten page: keyboard queue, resize, touch, TLE drop
+gen_map_data.py       — downloads world-atlas (pinned SHA-512), generates map_data.h
+tests/                — test_astro.c, test_sim.c  (make check)
+man/earth_orbit.6     — man page (make install)
+Makefile              — native, wasm, zip, pages, check, install
+.github/workflows/    — CI: native build + tests, WASM build, Pages deploy
 
-Generated at build time (not committed):
+Generated (git-ignored):
 map_data.h            — Natural Earth 1:50m C arrays (~1.8 MB, ~20 000 lines)
-world-atlas-2.0.2.tgz — cached npm tarball (~2 MB)
+world-atlas-2.0.2.tgz — cached npm tarball
+web/, docs/           — browser builds
 ```
 
 ---
@@ -348,9 +440,10 @@ world-atlas-2.0.2.tgz — cached npm tarball (~2 MB)
 
 | Symbol | Value | Description |
 |--------|-------|-------------|
-| `RE` | 6 371 000 m | Earth mean radius |
+| `RE` | 6 371 000 m | Earth mean radius (rendering, altitude, shadow) |
+| `RE_J2` | 6 378 137 m | Equatorial radius (J2 term only) |
 | `GM` | 3.986004418 × 10¹⁴ m³/s² | Gravitational parameter |
-| `Ω_E` | 7.2921150 × 10⁻⁵ rad/s | Earth rotation rate |
+| `Ω_E` | 7.2921159 × 10⁻⁵ rad/s | Earth rotation rate (sidereal) |
 | `J₂` | 1.08263 × 10⁻³ | Second zonal harmonic |
 | `DT_PHYS` | 20 s | Verlet outer timestep |
 | `GT_LEN` | 1 500 points | Ground track history per named satellite |

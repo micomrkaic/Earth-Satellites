@@ -3,6 +3,7 @@
 earth_orbit \- satellite orbital mechanics simulation
 .SH SYNOPSIS
 .B earth_orbit
+[\fB\-\-epoch\fR \fIYYYY\-MM\-DD[THH:MM[:SS]]\fR] [\fIelements.tle\fR]
 .SH DESCRIPTION
 .B earth_orbit
 is an interactive 3\-D simulation of eight Earth\-orbiting satellites with
@@ -16,8 +17,12 @@ Each satellite traces a fading trail; eccentric orbits (Molniya, Tundra)
 colour the trail cyan at perigee and the satellite's own colour at apogee,
 reflecting the speed difference.
 .PP
-The built\-in clock starts at J2000.0 (2000\-01\-01 12:00 UTC) and advances
-at the selected time scale, displaying real calendar UTC in the status bar.
+The built\-in clock starts at the current UTC time (or at
+.B \-\-epoch
+, or at the epoch of a loaded TLE) and advances at the selected time scale.
+The Earth is rotated by true sidereal time and the Sun follows the calendar
+date, so day/night, seasons and the displayed UTC agree.
+Satellites in Earth's shadow are dimmed.
 .SH SATELLITES
 Eight preset orbital regimes are simulated:
 .TP
@@ -44,7 +49,7 @@ Medium Earth orbit, GPS altitude, 55° inclination.
 Tundra orbit: eccentric (e=0.27) geosynchronous with 63.4° inclination.
 .TP
 .B 8 \- SSO
-Sun\-synchronous orbit at 98.7° inclination; default slot for TLE imports.
+Sun\-synchronous orbit at 98.6° inclination; slot replaced by an imported TLE.
 .SH CONTROLS
 .SS View
 .TP
@@ -81,7 +86,7 @@ Toggle individual satellites on/off.
 Fast\-forward exactly one sidereal day (86,164 s).
 .TP
 .B [
-Reset simulation to t=0 (J2000.0 epoch).
+Restart the simulation at its start epoch.
 .SS Features
 .TP
 .B J
@@ -96,6 +101,12 @@ Toggle GPS Walker 24/6/2 constellation overlay.
 .B F
 Toggle satellite footprint circles.
 .TP
+.B T
+Show ground stations; with a satellite selected, list its next passes.
+.TP
+.B O
+Predicted ground track for the next two orbits (map view).
+.TP
 .B H
 Show / hide the key\-binding help overlay.
 .TP
@@ -107,10 +118,15 @@ in PATH; desktop build only).
 .B Q\~/\~Esc
 Quit.
 .SS TLE import
-Drop a Two\-Line Element set (.tle) file onto the canvas (WebAssembly build)
-to replace satellite 8 with a real satellite's orbital parameters.
-The TLE is parsed on the fly; mean motion is converted to a semi\-major axis
-via the vis\-viva relation.
+Drop one or more Two\-Line Element sets (2\- or 3\-line format) onto the window,
+or pass a file on the command line.
+Sets are validated (format, checksums, ranges).
+The first replaces satellite 8 and sets the simulation epoch; the rest are
+drawn as catalogue markers.
+Near\-Earth sets (period under 225 minutes) are propagated with SGP4;
+deep\-space sets fall back to Kepler plus J2.
+.SS URL hash (WebAssembly)
+Speed, J2, toggles, view and zoom are mirrored into the page's URL hash.
 .SS Touch (WebAssembly)
 Single\-finger drag rotates the globe; two\-finger pinch zooms.
 .SH DISPLAY SCALING
@@ -138,6 +154,17 @@ frame and exits.
 Combine with
 .B SDL_VIDEODRIVER=dummy
 for a fully headless render.
+.TP
+.B EARTH_ORBIT_EPOCH
+Desktop only.
+Start epoch, same format as \fB\-\-epoch\fR.
+Snapshot runs default to 2026\-06\-21 12:00 UTC for reproducibility.
+.TP
+.B EARTH_ORBIT_SNAPSHOT_ADVANCE
+Sim seconds to advance before the snapshot.
+.TP
+.B EARTH_ORBIT_SNAPSHOT_SELECT
+0\-based satellite to select (shows the info and pass panels).
 .TP
 .B EARTH_ORBIT_SNAPSHOT_KEYS
 Keys to press before the snapshot, e.g.
@@ -180,12 +207,15 @@ Create
 for upload to itch.io.
 .TP
 .B make pages
-Copy the WASM build into
+Single\-file WASM build into
 .I docs/
-for GitHub Pages deployment.
+(git\-ignored; the GitHub Actions workflow publishes it).
+.TP
+.B make check
+Unit and integration tests under AddressSanitizer and UBSan.
 .SH PHYSICS
 Orbits are propagated with a velocity\-Verlet integrator at 20 s steps,
-with adaptive 1 s sub\-steps near perigee for eccentric orbits.
+with adaptive sub\-steps near perigee for eccentric orbits.
 When J2 is enabled the \fIJ\fR\s-2\d2\u\s0 = 1.08263×10\u\s-2-3\s0\d perturbation
 accelerates the satellite proportionally to the zonal harmonic of Earth's
 geopotential, causing nodal regression and apsidal precession.
