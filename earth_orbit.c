@@ -1381,7 +1381,8 @@ static void render_satellite(SDL_Renderer *ren, const Sat *s,
         if (eccentric) {
             double alt = v3len(s->trail[idx]) - RE;
             double t = (alt_hi > alt_lo) ? (alt - alt_lo)/(alt_hi - alt_lo) : 0.5;
-            if (t<0.0) t=0.0; if (t>1.0) t=1.0;
+            if (t<0.0) t=0.0;
+            if (t>1.0) t=1.0;
             /* Bright cyan at perigee (fast/low) → satellite colour at apogee.
                Cyan contrasts with every base colour including Molniya's red. */
             tr = (uint8_t)((  0.0*(1.0-t) + s->el->cr*t) * f);
@@ -1737,17 +1738,12 @@ static int    g_tle_loaded   = 0;
 static OrbEl  g_tle_el;             /* storage for dynamically-loaded TLE    */
 
 /* ======================================================================
-   WASM keyboard — polls a JS global variable set by shell.html.
-   Avoids ALL C/JS function-call boundary issues:
-     - No exported C functions called from JS
-     - No EM_JS object-literal brace problems
-     - No SDL2 focus detection (which is broken in newer Emscripten)
-   Shell.html sets window._wk to an SDL keycode integer when a key is
-   pressed.  C reads it each frame with EM_ASM_INT (ternary, no braces)
-   and clears it.  process_key() handles the rest.
+   WASM keyboard — shell.html pushes SDL keycodes into window._wkq (a JS
+   array, capped at 16); C drains one per call with EM_ASM_INT.  No exported
+   C functions, no SDL focus detection.  SDL_KEYDOWN is ignored under
+   Emscripten so a key is never handled twice.
    ====================================================================== */
 #ifdef __EMSCRIPTEN__
-/* Key queue (#3): JS pushes into window._wkq[]; C drains one per call. */
 static int wasm_poll_key(void)
 {
     return EM_ASM_INT(

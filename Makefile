@@ -112,6 +112,7 @@ pages: $(MAP_DATA)
 	    echo "  source emsdk/emsdk_env.sh"; \
 	    exit 1; }
 	mkdir -p docs
+	rm -f docs/index.wasm
 	$(EMCC) $(SRC) $(CFLAGS_PAGES) -o docs/index.html
 	@echo "docs/ is ready — commit it and enable GitHub Pages (main branch, /docs)."
 

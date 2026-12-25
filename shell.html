@@ -74,8 +74,9 @@
     })();
 
     /* ── Key map: physical key code → SDL keycode ──────────────────────
-       C polls window._wk each frame via EM_ASM_INT.  No C function call
-       from JS required — eliminates all export/scope issues entirely.   */
+       JS pushes keycodes into window._wkq; C drains the queue each frame
+       via EM_ASM_INT (wasm_poll_key).  SDL's own key events are disabled
+       in the WASM build, so each press is handled exactly once.          */
     var KEY_MAP = {
       'Space':32,'Escape':27,'Equal':61,'Minus':45,
       'KeyQ':113,'KeyR':114,'KeyJ':106,'KeyG':103,
@@ -84,17 +85,23 @@
       'Digit5':53,'Digit6':54,'Digit7':55,'Digit8':56,
       'BracketLeft':91,'BracketRight':93   /* [ ] epoch skip */
     };
+    var KEY_REPEAT_OK = { 'Equal':1, 'Minus':1 };   /* only speed keys auto-repeat */
+    var KEY_QUEUE_MAX = 16;
 
-    /* Key queue (#3): FIFO array; C drains one per call via EM_ASM_INT.
-       Capture phase fires regardless of DOM focus / iframe sandboxing.  */
+    /* Capture phase fires regardless of DOM focus / iframe sandboxing.
+       Browser shortcuts (Ctrl/Cmd/Alt + key) are left alone.            */
     window._wkq = [];
     window.addEventListener('keydown', function(e) {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       var sym = KEY_MAP[e.code];
-      if (sym !== undefined) {
-        window._wkq.push(sym);
-        e.preventDefault();
-      }
+      if (sym === undefined) return;
+      e.preventDefault();
+      if (e.repeat && !KEY_REPEAT_OK[e.code]) return;
+      if (window._wkq.length < KEY_QUEUE_MAX) window._wkq.push(sym);
     }, true);
+    /* Don't let keys pile up while the tab is hidden or unfocused. */
+    window.addEventListener('blur', function() { window._wkq.length = 0; });
+    document.addEventListener('visibilitychange', function() { window._wkq.length = 0; });
 
     var canvas    = document.getElementById('canvas');
     var container = document.getElementById('canvas-container');
